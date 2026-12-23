@@ -238,7 +238,8 @@ int encode(const float *tiles, const float *codebook,
     if (count < 0 || threads < 1 || beam < 0 || beam > histories) return -1;
     ExpandGroups<bits> expand = nullptr;
 #ifdef HT_TRELLIS_RUNTIME_AVX2
-    if (beam && __builtin_cpu_supports("avx2"))
+    // AVX2 expand walks symbols in 8-wide lanes; HT2 has only 4 symbols/group.
+    if (beam && bits >= 3 && __builtin_cpu_supports("avx2"))
         expand = expand_groups_avx2<bits>;
 #endif
     #pragma omp parallel num_threads(threads)
@@ -270,18 +271,23 @@ extern "C" int ht_encode_bits(const float *tiles, const float *codebook,
                                uint8_t *codes, int count, int threads, int beam, int bits) {
     if (bits == 4) return encode<4>(tiles, codebook, codes, count, threads, beam);
     if (bits == 3) return encode<3>(tiles, codebook, codes, count, threads, beam);
+    if (bits == 2) return encode<2>(tiles, codebook, codes, count, threads, beam);
     return -1;
 }
 
 extern "C" float ht_search_fixed_bits(const float *x, const float *codebook,
                                       int n, int boundary, uint8_t *codes, int bits) {
-    if ((bits != 3 && bits != 4) || n < 1 || n > length ||
+    if ((bits != 2 && bits != 3 && bits != 4) || n < 1 || n > length ||
         boundary < 0 || boundary >= (states >> bits))
         return std::numeric_limits<float>::quiet_NaN();
     if (bits == 4) {
         Workspace<4> w;
         return search(x, codebook, n, boundary, codes, w);
     }
-    Workspace<3> w;
+    if (bits == 3) {
+        Workspace<3> w;
+        return search(x, codebook, n, boundary, codes, w);
+    }
+    Workspace<2> w;
     return search(x, codebook, n, boundary, codes, w);
 }

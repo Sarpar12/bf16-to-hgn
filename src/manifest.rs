@@ -13,13 +13,38 @@ pub enum OutputProfile {
     #[default]
     V2,
     Ht43,
+    /// Same layout policy as HT43, but every routed trunk expert is HT4 (no HT3).
+    Ht4,
+    /// Experimental: HT43 minus one bit — even HT3 / odd HT2 experts.
+    Ht32,
 }
 impl OutputProfile {
     pub fn policy(self) -> &'static str {
         match self {
             Self::V2 => crate::POLICY,
             Self::Ht43 => "bf16-hgn-ht43-rtn-nf4-signed-rms-trellis-v1",
+            Self::Ht4 => "bf16-hgn-ht4-rtn-nf4-signed-rms-trellis-v1",
+            Self::Ht32 => "bf16-hgn-ht32-rtn-nf4-signed-rms-trellis-v1",
         }
+    }
+
+    /// Qwen4-35B-A3B HT packs use codebook id 3 (`pk16`) on trunk + experts.
+    pub fn policy_for_architecture(self, architecture: &str) -> &'static str {
+        if architecture == "qwen4_moe" {
+            match self {
+                Self::Ht4 => "bf16-hgn-ht4-pk16-rtn-nf4-signed-rms-trellis-v1",
+                Self::Ht43 => "bf16-hgn-ht43-pk16-rtn-nf4-signed-rms-trellis-v1",
+                Self::Ht32 => "bf16-hgn-ht32-pk16-rtn-nf4-signed-rms-trellis-v1",
+                Self::V2 => self.policy(),
+            }
+        } else {
+            self.policy()
+        }
+    }
+
+    /// HT43/HT4/HT32 keep Q8G64 trunk hyper-connection mixers (v2 uses Q6G64).
+    pub fn uses_q8_hyper(self) -> bool {
+        matches!(self, Self::Ht43 | Self::Ht4 | Self::Ht32)
     }
 }
 

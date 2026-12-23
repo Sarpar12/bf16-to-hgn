@@ -1,4 +1,4 @@
-//! Bounded codecs for the native Flash-Next v2 and HT43 storage profiles.
+//! Bounded codecs for the native Flash-Next v2, HT43, HT4, and HT32 storage profiles.
 //!
 //! Layouts and golden vectors: jtsylve/hgn-spec 1.1.0, commit
 //! 79e75fd4ae7642478823525b0a3212951f584af5 (STORAGE.md, TEST-VECTORS.md).
@@ -26,6 +26,12 @@ pub enum Encoding {
     Fp8G128,
     Ht,
     Ht3,
+    /// Experimental 2-bit Hadamard-trellis store (variant 0x1204); used by HT32 odd layers.
+    Ht2,
+    /// HT4 with codebook id 3 (`pk16`); variant `0x1308`. Qwen4-35B-A3B.
+    HtPk16,
+    /// HT3 with codebook id 3 (`pk16`); variant `0x1306`.
+    Ht3Pk16,
     I4r,
 }
 
@@ -39,7 +45,7 @@ impl Encoding {
             Self::Q4Cp => 5,
             Self::Q8G64 => 7,
             Self::Fp8G128 => 10,
-            Self::Ht | Self::Ht3 => 16,
+            Self::Ht | Self::Ht3 | Self::Ht2 | Self::HtPk16 | Self::Ht3Pk16 => 16,
             Self::I4r => 23,
             Self::Q6G64 => 24,
         }
@@ -49,8 +55,12 @@ impl Encoding {
         match self {
             Self::Q4Cp => 2,
             Self::Q6G64 => 64,
+            // bits 8–11 = codebook id (2=mul1, 3=pk16); bit 12 = scan order.
             Self::Ht => 0x1208,
             Self::Ht3 => 0x1206,
+            Self::Ht2 => 0x1204,
+            Self::HtPk16 => 0x1308,
+            Self::Ht3Pk16 => 0x1306,
             Self::I4r => 128,
             _ => 0,
         }
@@ -58,8 +68,18 @@ impl Encoding {
 
     pub fn ht_bits(self) -> Option<usize> {
         match self {
-            Self::Ht => Some(4),
-            Self::Ht3 => Some(3),
+            Self::Ht | Self::HtPk16 => Some(4),
+            Self::Ht3 | Self::Ht3Pk16 => Some(3),
+            Self::Ht2 => Some(2),
+            _ => None,
+        }
+    }
+
+    /// Procedural HT codebook table for encode/decode (65536 f32 levels).
+    pub fn ht_codebook_table(self) -> Option<&'static [f32]> {
+        match self {
+            Self::Ht | Self::Ht3 | Self::Ht2 => Some(ht_codebook()),
+            Self::HtPk16 | Self::Ht3Pk16 => Some(crate::ht_codebook::pk16_table()),
             _ => None,
         }
     }
@@ -365,13 +385,13 @@ pub fn payload_layout(encoding: Encoding, rows: usize, cols: usize) -> Result<Pa
         }
         Encoding::Fp8G128 => {
             ensure!(
-                cols == 160,
-                "fp8g is only defined for n-gram rows of 160 values"
+                cols == 160 || cols == 128,
+                "fp8g is only defined for n-gram rows of 160 (Flash-Next) or 128 (Qwen4-35B-A3B) values"
             );
             layout.scales_offset = pad(values, 64)?;
             add(layout.scales_offset, 4)?
         }
-        Encoding::Ht | Encoding::Ht3 | Encoding::I4r => {
+        Encoding::Ht | Encoding::Ht3 | Encoding::Ht2 | Encoding::HtPk16 | Encoding::Ht3Pk16 | Encoding::I4r => {
             ensure!(
                 rows % 128 == 0 && cols % 128 == 0,
                 "rotated matrices require rows and columns divisible by 128"
@@ -1185,6 +1205,7 @@ fn encode_ht_gpu_rotated(
     cols: usize,
     meta: &QuantMeta<'_>,
     bits: usize,
+    codebook: &[f32],
 ) -> Result<Option<Vec<u8>>> {
     type Native = unsafe extern "C" fn(
         *const *const f32,
@@ -1219,7 +1240,7 @@ fn encode_ht_gpu_rotated(
             su.as_ptr(),
             scales.as_ptr(),
             c_int::try_from(parts.len())?,
-            ht_codebook().as_ptr(),
+            codebook.as_ptr(),
             symbols.as_mut_ptr(),
             c_int::try_from(rows / 128)?,
             c_int::try_from(cols)?,
@@ -1295,9 +1316,18 @@ fn ht_band_value_count(rows: usize, cols: usize, paired: bool) -> Result<usize> 
     Ok(count)
 }
 
-fn encode_ht_tiles(tiles: &[f32], meta: &QuantMeta<'_>, bits: usize) -> Result<Vec<u8>> {
+fn encode_ht_tiles(
+    tiles: &[f32],
+    meta: &QuantMeta<'_>,
+    bits: usize,
+    codebook: &[f32],
+) -> Result<Vec<u8>> {
     let count = native_ht_tile_count(tiles.len())?;
-    ensure!(bits == 3 || bits == 4, "unsupported HT code width");
+    ensure!(
+        bits == 2 || bits == 3 || bits == 4,
+        "unsupported HT code width"
+    );
+    ensure!(codebook.len() == 65536, "HT codebook must have 65536 entries");
     ensure!(
         tiles.iter().all(|x| x.is_finite() && x.abs() <= 1.0e17),
         "HT values exceed finite cost range"
@@ -1314,7 +1344,7 @@ fn encode_ht_tiles(tiles: &[f32], meta: &QuantMeta<'_>, bits: usize) -> Result<V
             let result = unsafe {
                 ht_encode_bits(
                     tiles.as_ptr(),
-                    ht_codebook().as_ptr(),
+                    codebook.as_ptr(),
                     symbols.as_mut_ptr(),
                     count,
                     threads,
@@ -1333,7 +1363,7 @@ fn encode_ht_tiles(tiles: &[f32], meta: &QuantMeta<'_>, bits: usize) -> Result<V
                 let result = unsafe {
                     ht_encode_bits_hip(
                         tiles.as_ptr(),
-                        ht_codebook().as_ptr(),
+                        codebook.as_ptr(),
                         symbols.as_mut_ptr(),
                         count,
                         meta.ht_beam as c_int,
@@ -1354,7 +1384,7 @@ fn encode_ht_tiles(tiles: &[f32], meta: &QuantMeta<'_>, bits: usize) -> Result<V
                 let result = unsafe {
                     ht_encode_bits_cuda(
                         tiles.as_ptr(),
-                        ht_codebook().as_ptr(),
+                        codebook.as_ptr(),
                         symbols.as_mut_ptr(),
                         count,
                         meta.ht_beam as c_int,
@@ -1445,13 +1475,20 @@ pub fn encode_rows(
                 scales: Vec::new(),
             })
         }
-        Encoding::Ht | Encoding::Ht3 => {
+        Encoding::Ht | Encoding::Ht3 | Encoding::Ht2 | Encoding::HtPk16 | Encoding::Ht3Pk16 => {
             validate_rotation(rows, cols, meta, false)?;
+            let codebook = encoding.ht_codebook_table().unwrap();
             {
                 let bits = encoding.ht_bits().unwrap();
-                if let Some(codes) =
-                    encode_ht_gpu_rotated(&[(input, meta.sv)], meta.su, rows, cols, meta, bits)?
-                {
+                if let Some(codes) = encode_ht_gpu_rotated(
+                    &[(input, meta.sv)],
+                    meta.su,
+                    rows,
+                    cols,
+                    meta,
+                    bits,
+                    codebook,
+                )? {
                     return Ok(EncodedBlock {
                         codes,
                         scales: Vec::new(),
@@ -1471,7 +1508,7 @@ pub fn encode_rows(
                 &mut rotated,
             )?;
             Ok(EncodedBlock {
-                codes: encode_ht_tiles(&rotated, meta, encoding.ht_bits().unwrap())?,
+                codes: encode_ht_tiles(&rotated, meta, encoding.ht_bits().unwrap(), codebook)?,
                 scales: Vec::new(),
             })
         }
@@ -1531,6 +1568,7 @@ pub fn encode_ht_gate_up_bands(
         "paired HT bands must use the same encoder settings"
     );
     validate_ht_backend(gate_meta)?;
+    let codebook = encoding.ht_codebook_table().context("gate/up bands require HT")?;
     {
         if let Some(codes) = encode_ht_gpu_rotated(
             &[(gate, gate_meta.sv), (up, up_meta.sv)],
@@ -1539,6 +1577,7 @@ pub fn encode_ht_gate_up_bands(
             cols,
             gate_meta,
             bits,
+            codebook,
         )? {
             return Ok(codes);
         }
@@ -1566,16 +1605,15 @@ pub fn encode_ht_gate_up_bands(
         },
         &mut tiles,
     )?;
-    encode_ht_tiles(&tiles, gate_meta, bits)
+    encode_ht_tiles(&tiles, gate_meta, bits, codebook)
 }
 
 fn read_half(bytes: &[u8]) -> f32 {
     f16::from_le_bytes([bytes[0], bytes[1]]).to_f32()
 }
 
-fn decode_ht_tile(bytes: &[u8], bits: usize, out: &mut [f32; 256]) {
+fn decode_ht_tile(bytes: &[u8], bits: usize, codebook: &[f32], out: &mut [f32; 256]) {
     let words = bytes.len() / 4;
-    let codebook = ht_codebook();
     for (i, value) in out.iter_mut().enumerate() {
         let end = bits * (i + 1) - 1;
         let w = end / 32;
@@ -1599,6 +1637,7 @@ fn decode_ht_rotated(
     cols: usize,
     row_tiles: usize,
     offset: usize,
+    codebook: &[f32],
 ) -> Vec<f32> {
     let mut values = vec![0.0; rows * cols];
     let mut tile = [0.0; 256];
@@ -1610,6 +1649,7 @@ fn decode_ht_rotated(
                 decode_ht_tile(
                     &bytes[t * tile_bytes..(t + 1) * tile_bytes],
                     bits,
+                    codebook,
                     &mut tile,
                 );
                 for (i, &value) in tile.iter().enumerate() {
@@ -1639,7 +1679,16 @@ pub fn decode_ht_gate_up_band(
         "paired HT band size mismatch"
     );
     validate_decode_rotation(128, cols, meta)?;
-    let mut values = decode_ht_rotated(bytes, bits, 128, cols, 16, if up { 8 } else { 0 });
+    let codebook = encoding.ht_codebook_table().context("gate/up bands require HT")?;
+    let mut values = decode_ht_rotated(
+        bytes,
+        bits,
+        128,
+        cols,
+        16,
+        if up { 8 } else { 0 },
+        codebook,
+    );
     unrotate_in_place(&mut values, 128, cols, meta);
     ensure!(
         values.iter().all(|v| v.is_finite()),
@@ -1699,7 +1748,15 @@ pub fn decode_rows(
         );
     }
     let mut values = match encoding.ht_bits() {
-        Some(bits) => decode_ht_rotated(&block.codes, bits, rows, cols, 8, 0),
+        Some(bits) => decode_ht_rotated(
+            &block.codes,
+            bits,
+            rows,
+            cols,
+            8,
+            0,
+            encoding.ht_codebook_table().unwrap(),
+        ),
         None => vec![0.0; count],
     };
     match encoding {
@@ -1780,7 +1837,7 @@ pub fn decode_rows(
                 *value = fp8_decode(code) * meta.fp8_scale;
             }
         }
-        Encoding::Ht | Encoding::Ht3 => {}
+        Encoding::Ht | Encoding::Ht3 | Encoding::Ht2 | Encoding::HtPk16 | Encoding::Ht3Pk16 => {}
         Encoding::I64 => unreachable!(),
     }
     if encoding.ht_bits().is_some() || encoding == Encoding::I4r {
@@ -1844,7 +1901,8 @@ mod tests {
         assert!(payload_layout(Encoding::F32, usize::MAX, 2).is_err());
         assert!(payload_layout(Encoding::Ht, 127, 128).is_err());
         assert!(payload_layout(Encoding::Q4Cp, 1, 31).is_err());
-        assert!(payload_layout(Encoding::Fp8G128, 1, 128).is_err());
+        assert!(payload_layout(Encoding::Fp8G128, 1, 128).is_ok());
+        assert!(payload_layout(Encoding::Fp8G128, 1, 96).is_err());
     }
 
     #[test]
@@ -2232,7 +2290,7 @@ mod tests {
         let bytes = spec_words(32);
         assert_eq!(&bytes[..16], &hex("b979379e72f36e3c2b6da6dae4e6dd78"));
         let mut tile = [0.0; 256];
-        decode_ht_tile(&bytes, 4, &mut tile);
+        decode_ht_tile(&bytes, 4, ht_codebook(), &mut tile);
         let decoded_bits: Vec<u8> = tile
             .iter()
             .flat_map(|&v| f16::from_f32(v).to_le_bytes())
@@ -2277,6 +2335,42 @@ mod tests {
         );
         assert_eq!(values[0], -0.0005001630634069443);
         assert_eq!(values[129], 0.006169011816382408);
+    }
+
+    #[test]
+    fn ht2_encode_decode_roundtrip_is_finite() {
+        let su: Vec<f32> = (0..128)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let sv: Vec<f32> = (0..128)
+            .map(|i| (1 + i % 7) as f32 / 64.0 * if i % 3 == 0 { -1.0 } else { 1.0 })
+            .collect();
+        let input: Vec<f32> = (0..128 * 128)
+            .map(|i| ((i % 17) as f32 - 8.0) / 32.0)
+            .collect();
+        let meta = QuantMeta {
+            su: &su,
+            sv: &sv,
+            ht_beam: 8,
+            ..QuantMeta::default()
+        };
+        let block = encode_rows(Encoding::Ht2, &input, 128, 128, &meta).unwrap();
+        assert_eq!(block.codes.len(), 128 * 128 * 2 / 8);
+        assert_eq!(Encoding::Ht2.variant(), 0x1204);
+        assert_eq!(Encoding::Ht2.ht_bits(), Some(2));
+        let decoded = decode_rows(Encoding::Ht2, &block, 128, 128, &meta).unwrap();
+        assert_eq!(decoded.len(), input.len());
+        assert!(decoded.iter().all(|v| v.is_finite()));
+        let mse: f64 = input
+            .iter()
+            .zip(&decoded)
+            .map(|(a, b)| {
+                let d = f64::from(*a) - f64::from(*b);
+                d * d
+            })
+            .sum::<f64>()
+            / input.len() as f64;
+        assert!(mse < 0.5, "HT2 MSE too high: {mse}");
     }
 
     #[test]
@@ -2385,12 +2479,12 @@ mod tests {
             }
         }
         let bytes = spec_words(128 * cols / 4);
-        let gate_decoded = decode_ht_rotated(&bytes, 4, 128, cols, 16, 0);
-        let up_decoded = decode_ht_rotated(&bytes, 4, 128, cols, 16, 8);
+        let gate_decoded = decode_ht_rotated(&bytes, 4, 128, cols, 16, 0, ht_codebook());
+        let up_decoded = decode_ht_rotated(&bytes, 4, 128, cols, 16, 8, ht_codebook());
         let mut first_gate = [0.0; 256];
         let mut first_up = [0.0; 256];
-        decode_ht_tile(&bytes[..128], 4, &mut first_gate);
-        decode_ht_tile(&bytes[1024..1152], 4, &mut first_up);
+        decode_ht_tile(&bytes[..128], 4, ht_codebook(), &mut first_gate);
+        decode_ht_tile(&bytes[1024..1152], 4, ht_codebook(), &mut first_up);
         assert_eq!(gate_decoded[0], first_gate[0]);
         assert_eq!(up_decoded[0], first_up[0]);
         assert_eq!(gate_decoded[8], first_gate[128]);
@@ -2474,12 +2568,12 @@ mod tests {
             threads: 1,
             ..QuantMeta::default()
         };
-        let encoded = encode_ht_tiles(&source, &meta, 4).unwrap();
+        let encoded = encode_ht_tiles(&source, &meta, 4, ht_codebook()).unwrap();
         assert_eq!(encoded, vec![0u8; 128]);
-        let encoded_two = encode_ht_tiles(&source, &QuantMeta { threads: 2, ..meta }, 4).unwrap();
+        let encoded_two = encode_ht_tiles(&source, &QuantMeta { threads: 2, ..meta }, 4, ht_codebook()).unwrap();
         assert_eq!(encoded, encoded_two);
         let mut decoded = [0.0; 256];
-        decode_ht_tile(&encoded, 4, &mut decoded);
+        decode_ht_tile(&encoded, 4, ht_codebook(), &mut decoded);
         assert_eq!(decoded, source);
     }
 
@@ -2511,14 +2605,15 @@ mod tests {
         revived[0] = 1.0;
         assert!(rotate_into(&revived, 128, 128, &meta, RotationOrder::Rows, &mut out).is_err());
         assert!(encode_rows(Encoding::I4r, &revived, 128, 128, &meta).is_err());
-        assert!(encode_ht_tiles(&[f32::NAN; 256], &QuantMeta::default(), 4).is_err());
+        assert!(encode_ht_tiles(&[f32::NAN; 256], &QuantMeta::default(), 4, ht_codebook()).is_err());
         assert!(encode_ht_tiles(
             &[0.0; 256],
             &QuantMeta {
                 ht_beam: 4097,
                 ..QuantMeta::default()
             },
-            4
+            4,
+            ht_codebook()
         )
         .is_err());
     }
@@ -2527,7 +2622,7 @@ mod tests {
     fn ht3_published_tile_golden_covers_word_crossings_and_wraparound() {
         let bytes = spec_words(24);
         let mut tile = [0.0; 256];
-        decode_ht_tile(&bytes, 3, &mut tile);
+        decode_ht_tile(&bytes, 3, ht_codebook(), &mut tile);
         let halves: Vec<u8> = tile
             .iter()
             .flat_map(|&v| f16::from_f32(v).to_le_bytes())
@@ -2580,7 +2675,7 @@ mod tests {
     #[test]
     fn ht3_fixed_search_closes_thirteen_bits_not_five_whole_symbols() {
         let mut source = [0.0; 256];
-        decode_ht_tile(&spec_words(24), 3, &mut source);
+        decode_ht_tile(&spec_words(24), 3, ht_codebook(), &mut source);
         let boundary = 0x6958 & 0x1fff;
         let mut symbols = [0u8; 256];
         // SAFETY: native search receives complete 256-value input/output and
@@ -2602,18 +2697,18 @@ mod tests {
         assert_eq!(tail & 0x1fff, boundary as u16);
         let packed = pack_ht_symbols(&symbols, 3);
         let mut decoded = [0.0; 256];
-        decode_ht_tile(&packed, 3, &mut decoded);
+        decode_ht_tile(&packed, 3, ht_codebook(), &mut decoded);
         assert_eq!(decoded, source);
         for beam in [1, 7, 128] {
             let meta = QuantMeta {
                 ht_beam: beam,
                 ..QuantMeta::default()
             };
-            let encoded = encode_ht_tiles(&[-3.453125; 256], &meta, 3).unwrap();
+            let encoded = encode_ht_tiles(&[-3.453125; 256], &meta, 3, ht_codebook()).unwrap();
             assert_eq!(encoded, vec![0; 96]);
             assert_eq!(
                 encoded,
-                encode_ht_tiles(&[-3.453125; 256], &QuantMeta { threads: 2, ..meta }, 3).unwrap()
+                encode_ht_tiles(&[-3.453125; 256], &QuantMeta { threads: 2, ..meta }, 3, ht_codebook()).unwrap()
             );
         }
     }
@@ -2819,7 +2914,7 @@ mod backend_tests {
                 );
             }
         }
-        for encoding in [Encoding::Ht, Encoding::Ht3] {
+        for encoding in [Encoding::Ht, Encoding::Ht3, Encoding::HtPk16, Encoding::Ht3Pk16] {
             let bytes = payload_layout(encoding, 128, 128).unwrap().len as usize;
             let block = EncodedBlock {
                 codes: vec![0; bytes],
@@ -2861,7 +2956,7 @@ mod backend_tests {
                 ht_backend: right,
                 ..cpu
             };
-            for encoding in [Encoding::Ht, Encoding::Ht3] {
+            for encoding in [Encoding::Ht, Encoding::Ht3, Encoding::HtPk16, Encoding::Ht3Pk16] {
                 let error = encode_ht_gate_up_bands(encoding, &input, &input, 128, &left, &right)
                     .unwrap_err()
                     .to_string();
@@ -2883,7 +2978,7 @@ mod backend_tests {
             ..Default::default()
         };
         for bits in [3, 4] {
-            let error = encode_ht_tiles(&[0.0; 256], &gpu, bits)
+            let error = encode_ht_tiles(&[0.0; 256], &gpu, bits, ht_codebook())
                 .unwrap_err()
                 .to_string();
             assert!(error.contains(feature));
@@ -2896,7 +2991,7 @@ mod backend_tests {
             ..gpu
         };
         let input = vec![0.0; 128 * 128];
-        for encoding in [Encoding::Ht, Encoding::Ht3] {
+        for encoding in [Encoding::Ht, Encoding::Ht3, Encoding::HtPk16, Encoding::Ht3Pk16] {
             assert!(encode_rows(encoding, &input, 128, 128, &gpu)
                 .unwrap_err()
                 .to_string()
@@ -3092,7 +3187,7 @@ mod backend_tests {
             .flat_map(|i| (0x6958e34bu32.wrapping_mul(i as u32 + 1)).to_le_bytes())
             .collect();
         let mut closed = [0.0; 256];
-        decode_ht_tile(&packed, bits, &mut closed);
+        decode_ht_tile(&packed, bits, ht_codebook(), &mut closed);
         tiles.extend(closed);
         tiles
     }
@@ -3192,7 +3287,7 @@ mod backend_tests {
         let up_signs = generate_signs(19, "hip-test-up", 128);
         let gate_sv = ht_row_scales(&gate, 128, cols, &gate_signs).unwrap();
         let up_sv = ht_row_scales(&up, 128, cols, &up_signs).unwrap();
-        for encoding in [Encoding::Ht, Encoding::Ht3] {
+        for encoding in [Encoding::Ht, Encoding::Ht3, Encoding::HtPk16, Encoding::Ht3Pk16] {
             for beam in [1, 8, 128, 256] {
                 let cpu = QuantMeta {
                     su: &su,

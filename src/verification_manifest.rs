@@ -140,7 +140,11 @@ pub(crate) fn read_manifest(
                 "manifest specification mismatch"
             );
             ensure!(
-                current.policy == current.options.profile.policy(),
+                current.policy
+                    == current
+                        .options
+                        .profile
+                        .policy_for_architecture(&current.plan.architecture),
                 "manifest quantization policy mismatch"
             );
             // Encoder digests record provenance, not authorization; rebuilding

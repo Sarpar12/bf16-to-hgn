@@ -1,4 +1,5 @@
 use super::*;
+use crate::verify::VERIFICATION_HT_CODEBOOK;
 use crate::Rotation;
 use std::{
     fs::File,
@@ -19,7 +20,7 @@ fn independent_ht_oracle_matches_published_full_rotation_golden() {
     let sv: Vec<f32> = (0..128)
         .map(|r| (8 + r % 8) as f32 / 512.0 * if r % 3 == 0 { -1.0 } else { 1.0 })
         .collect();
-    let values = decode_ht_independent(&words(2048), 4, 128, None, &su, &sv).unwrap();
+    let values = decode_ht_independent(&words(2048), 4, 128, None, &su, &sv, &VERIFICATION_HT_CODEBOOK).unwrap();
     let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(
         format!("{:x}", Sha256::digest(&raw)),
@@ -34,7 +35,7 @@ fn independent_ht3_oracle_matches_direct_fp64_sum_at_word_and_tile_boundaries() 
     let bytes = words(1536);
     let su = vec![1.0; 128];
     let sv = vec![0.5; 128];
-    let decoded = decode_ht_independent(&bytes, 3, 128, None, &su, &sv).unwrap();
+    let decoded = decode_ht_independent(&bytes, 3, 128, None, &su, &sv, &VERIFICATION_HT_CODEBOOK).unwrap();
     // Reference deliberately reads each of the 16 state bits individually and
     // evaluates the complete mathematical sum, not a fast Hadamard transform.
     for (row, col) in [
@@ -80,17 +81,17 @@ fn independent_paired_oracle_distinguishes_gate_up_and_column_tiles() {
         let mut su = vec![1.0; cols];
         su[128] = -1.0;
         let sv = vec![0.5; 128];
-        let gate = decode_ht_independent(&bytes, bits, cols, Some(false), &su, &sv).unwrap();
-        let up = decode_ht_independent(&bytes, bits, cols, Some(true), &su, &sv).unwrap();
+        let gate = decode_ht_independent(&bytes, bits, cols, Some(false), &su, &sv, &VERIFICATION_HT_CODEBOOK).unwrap();
+        let up = decode_ht_independent(&bytes, bits, cols, Some(true), &su, &sv, &VERIFICATION_HT_CODEBOOK).unwrap();
         assert_eq!((gate[0], gate[128]), (-221.0, 221.0));
         assert_eq!((up[0], up[128]), (-41.6875, 41.6875));
         assert_eq!(gate.iter().filter(|&&v| v != 0.0).count(), 2);
         assert_eq!(up.iter().filter(|&&v| v != 0.0).count(), 2);
         assert!(
-            decode_ht_independent(&bytes[..bytes.len() - 1], bits, cols, Some(true), &su, &sv)
+            decode_ht_independent(&bytes[..bytes.len() - 1], bits, cols, Some(true), &su, &sv, &VERIFICATION_HT_CODEBOOK)
                 .is_err()
         );
-        assert!(decode_ht_independent(&bytes, bits, cols, None, &su, &sv).is_err());
+        assert!(decode_ht_independent(&bytes, bits, cols, None, &su, &sv, &VERIFICATION_HT_CODEBOOK).is_err());
     }
 }
 
@@ -195,7 +196,7 @@ fn stock_ht43_expert_bands_match_independent_oracle() {
                     .map(|v| half::f16::from_le_bytes(v.try_into().unwrap()).to_f32())
                     .collect();
                 let expected =
-                    decode_ht_independent(&bytes, bits, cols, paired.then_some(up), &su, &sv)
+                    decode_ht_independent(&bytes, bits, cols, paired.then_some(up), &su, &sv, &VERIFICATION_HT_CODEBOOK)
                         .unwrap();
                 let canonical = format!("model.language_model.{prefix}.{projection}");
                 let actual = source

@@ -395,7 +395,7 @@ impl HgnSidecar {
                 };
             if tensor.name == NGRAM {
                 ensure!(
-                    tensor.shape.len() == 3 && tensor.cols == 160,
+                    tensor.shape.len() == 3 && (tensor.cols == 160 || tensor.cols == 128),
                     "n-gram table must have shape [parts, rows, 160]"
                 );
                 let parts = tensor.shape[0];
@@ -837,9 +837,16 @@ impl HgnSource {
         ensure!(
             matches!(
                 main.identity.as_str(),
-                "qwen3.8-flash-next-v2" | "qwen3.8-flash-next-ht43"
+                "qwen3.8-flash-next-v2"
+                    | "qwen3.8-flash-next-ht43"
+                    | "qwen3.8-flash-next-ht4"
+                    | "qwen3.8-flash-next-ht32"
+                    | "qwen4-35b-a3b-v2"
+                    | "qwen4-35b-a3b-ht43"
+                    | "qwen4-35b-a3b-ht4"
+                    | "qwen4-35b-a3b-ht32"
             ),
-            "unsupported HGN checkpoint identity {:?}; expected native v2 or HT43",
+            "unsupported HGN checkpoint identity {:?}; expected Flash-Next or Qwen4-35B-A3B v2/HT43/HT4/HT32",
             main.identity
         );
         let parent = model_path.parent().context("HGN path has no parent")?;
@@ -1087,11 +1094,14 @@ fn encoding(code: u32, variant: u32) -> Result<Encoding> {
         (5, 2) => Encoding::Q4Cp,
         (7, 0) => Encoding::Q8G64,
         (10, 0) => Encoding::Fp8G128,
+        (16, 0x1204) => Encoding::Ht2,
         (16, 0x1206) => Encoding::Ht3,
         (16, 0x1208) => Encoding::Ht,
+        (16, 0x1306) => Encoding::Ht3Pk16,
+        (16, 0x1308) => Encoding::HtPk16,
         (23, 128) => Encoding::I4r,
         (24, 64) => Encoding::Q6G64,
-        _ => bail!("unsupported HGN store/variant {code}/{variant:#x}; supported stores: 0,1,2,4,5/2,7,10,16/0x1206,16/0x1208,23/128,24/64"),
+        _ => bail!("unsupported HGN store/variant {code}/{variant:#x}; supported stores: 0,1,2,4,5/2,7,10,16/0x1204,16/0x1206,16/0x1208,16/0x1306,16/0x1308,23/128,24/64"),
     };
     Ok(value)
 }

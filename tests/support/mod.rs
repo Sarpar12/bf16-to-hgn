@@ -312,6 +312,10 @@ pub fn matrix_fixture(parent: &Path, profile: OutputProfile) -> Result<(Snapshot
         });
         let encoding = if profile == OutputProfile::Ht43 && layer == 1 {
             Encoding::Ht3
+        } else if profile == OutputProfile::Ht32 && layer == 1 {
+            Encoding::Ht2
+        } else if profile == OutputProfile::Ht32 {
+            Encoding::Ht3
         } else {
             Encoding::Ht
         };
@@ -325,7 +329,7 @@ pub fn matrix_fixture(parent: &Path, profile: OutputProfile) -> Result<(Snapshot
         "layers.0.hyper_connection_mixer.weight",
         hyper,
         &[4, 320],
-        if profile == OutputProfile::Ht43 {
+        if profile.uses_q8_hyper() {
             Encoding::Q8G64
         } else {
             Encoding::Q6G64
@@ -358,6 +362,8 @@ pub fn matrix_fixture(parent: &Path, profile: OutputProfile) -> Result<(Snapshot
             identity: match profile {
                 OutputProfile::V2 => "bf16-hgn-v2-matrix-fixture",
                 OutputProfile::Ht43 => "bf16-hgn-ht43-matrix-fixture",
+                OutputProfile::Ht4 => "bf16-hgn-ht4-matrix-fixture",
+                OutputProfile::Ht32 => "bf16-hgn-ht32-matrix-fixture",
             }
             .into(),
             tensors: main,

@@ -590,7 +590,10 @@ pub fn convert(
         encoder_sha256: ENCODER_SHA256.into(),
         spec_version: SPEC_VERSION.into(),
         spec_commit: SPEC_COMMIT.into(),
-        policy: options.profile.policy().into(),
+        policy: options
+            .profile
+            .policy_for_architecture(&plan.architecture)
+            .into(),
         options: options.clone(),
         plan: plan.clone(),
         config_sha256,

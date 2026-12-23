@@ -196,9 +196,9 @@ pub(crate) enum WorkClass {
     ScanFp8Scale,
 }
 
-const ENCODING_CLASSES: usize = 11;
-/// HT3/HT4, I4R and Q4C-P, each on HIP and CUDA.
-const GPU_CLASSES: usize = 8;
+const ENCODING_CLASSES: usize = 12;
+/// HT2/HT3/HT4, I4R and Q4C-P, each on HIP and CUDA.
+const GPU_CLASSES: usize = 10;
 const WORK_CLASSES: usize = ENCODING_CLASSES + GPU_CLASSES + 3 + 2;
 
 impl WorkClass {
@@ -239,18 +239,21 @@ impl WorkClass {
                 Encoding::Q8G64 => 5,
                 Encoding::Q6G64 => 6,
                 Encoding::Fp8G128 => 7,
-                Encoding::Ht => 8,
-                Encoding::Ht3 => 9,
-                Encoding::I4r => 10,
+                Encoding::Ht | Encoding::HtPk16 => 8,
+                Encoding::Ht3 | Encoding::Ht3Pk16 => 9,
+                Encoding::Ht2 => 10,
+                Encoding::I4r => 11,
             },
-            Self::Encode(Encoding::Ht, Device::Hip) => ENCODING_CLASSES,
-            Self::Encode(Encoding::Ht3, Device::Hip) => ENCODING_CLASSES + 1,
-            Self::Encode(Encoding::Ht, Device::Cuda) => ENCODING_CLASSES + 2,
-            Self::Encode(Encoding::Ht3, Device::Cuda) => ENCODING_CLASSES + 3,
-            Self::Encode(Encoding::I4r, Device::Cuda) => ENCODING_CLASSES + 4,
-            Self::Encode(Encoding::I4r, Device::Hip) => ENCODING_CLASSES + 5,
-            Self::Encode(Encoding::Q4Cp, Device::Cuda) => ENCODING_CLASSES + 6,
-            Self::Encode(Encoding::Q4Cp, Device::Hip) => ENCODING_CLASSES + 7,
+            Self::Encode(Encoding::Ht | Encoding::HtPk16, Device::Hip) => ENCODING_CLASSES,
+            Self::Encode(Encoding::Ht3 | Encoding::Ht3Pk16, Device::Hip) => ENCODING_CLASSES + 1,
+            Self::Encode(Encoding::Ht2, Device::Hip) => ENCODING_CLASSES + 2,
+            Self::Encode(Encoding::Ht | Encoding::HtPk16, Device::Cuda) => ENCODING_CLASSES + 3,
+            Self::Encode(Encoding::Ht3 | Encoding::Ht3Pk16, Device::Cuda) => ENCODING_CLASSES + 4,
+            Self::Encode(Encoding::Ht2, Device::Cuda) => ENCODING_CLASSES + 5,
+            Self::Encode(Encoding::I4r, Device::Cuda) => ENCODING_CLASSES + 6,
+            Self::Encode(Encoding::I4r, Device::Hip) => ENCODING_CLASSES + 7,
+            Self::Encode(Encoding::Q4Cp, Device::Cuda) => ENCODING_CLASSES + 8,
+            Self::Encode(Encoding::Q4Cp, Device::Hip) => ENCODING_CLASSES + 9,
             Self::Encode(_, Device::Hip | Device::Cuda) => {
                 unreachable!("only HT, I4R and Q4C-P encoding run on a GPU")
             }
@@ -1190,7 +1193,7 @@ mod tests {
                 I4R_HIP
             );
             for i4r in [I4rBackend::Cpu, I4rBackend::Hip, I4rBackend::Cuda] {
-                for encoding in [Encoding::Ht, Encoding::Ht3] {
+                for encoding in [Encoding::Ht, Encoding::Ht3, Encoding::Ht2] {
                     let class = WorkClass::encode(encoding, ht, i4r, Q4cpBackend::Cpu);
                     assert_eq!(class, WorkClass::Encode(encoding, ht.into()));
                     assert_eq!(class.backend_label(), ht.label());

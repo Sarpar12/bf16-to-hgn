@@ -21,7 +21,7 @@ use std::{
 #[command(
     version,
     about = "Convert complete Qwen3.8 Flash-Next HF, HGN, or GGUF sources to native HGN",
-    long_about = "Deterministic native v2 (default) or HT43 HGN conversion for complete Flash-Next weights. Imported HGN/GGUF sources are requantized from their decoded values, not treated as original BF16. Matching config/tokenizer and all required sidecars must be supplied; no stock weights are substituted."
+    long_about = "Deterministic native v2 (default), HT43, HT4, or experimental HT32 HGN conversion for complete Flash-Next weights. HT4 matches HT43 with all-HT4 experts; HT32 is HT43 minus one bit (even HT3 / odd HT2). Imported HGN/GGUF sources are requantized from their decoded values, not treated as original BF16. Matching config/tokenizer and all required sidecars must be supplied; no stock weights are substituted."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -168,7 +168,7 @@ impl InputOptions {
 
 #[derive(Args)]
 struct EncodingOptions {
-    /// Native output profile. Existing v2 is the default.
+    /// Native output profile: v2 (default), ht43, ht4 (all HT4), or experimental ht32 (even HT3 / odd HT2).
     #[arg(long, value_enum, default_value_t = OutputProfile::V2)]
     profile: OutputProfile,
     /// Stable seed for generated Hadamard sign vectors.
@@ -330,7 +330,7 @@ fn summary(
         outputs.push(json!({ "filename": file.filename, "identity": file.identity, "tensors": file.tensors.len(), "bytes": container::layout(file)?.file_size, "stores": stores }));
     }
     Ok(
-        json!({ "architecture": plan.architecture, "source_format": snapshot.kind(), "source_tensors": snapshot.tensors().len(), "source_shards": shards.len(), "canonical_source_payload_bytes": source_bytes, "source_dtypes": dtypes, "outputs": outputs, "assets": plan.assets, "output_hgn_bytes": conversion::planned_bytes(plan)?, "spec_version": SPEC_VERSION, "spec_commit": SPEC_COMMIT, "profile": options.profile, "ht_backend": options.ht_backend, "i4r_backend": options.i4r_backend, "q4cp_backend": options.q4cp_backend, "policy": options.profile.policy(), "tensor_payloads_read": false }),
+        json!({ "architecture": plan.architecture, "source_format": snapshot.kind(), "source_tensors": snapshot.tensors().len(), "source_shards": shards.len(), "canonical_source_payload_bytes": source_bytes, "source_dtypes": dtypes, "outputs": outputs, "assets": plan.assets, "output_hgn_bytes": conversion::planned_bytes(plan)?, "spec_version": SPEC_VERSION, "spec_commit": SPEC_COMMIT, "profile": options.profile, "ht_backend": options.ht_backend, "i4r_backend": options.i4r_backend, "q4cp_backend": options.q4cp_backend, "policy": options.profile.policy_for_architecture(&plan.architecture), "tensor_payloads_read": false }),
     )
 }
 

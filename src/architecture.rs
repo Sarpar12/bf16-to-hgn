@@ -14,25 +14,30 @@ use crate::{ContainerPlan, ConversionPlan, Origin, Rotation, TensorPlan};
 
 // hgn-spec 1.1.0, 79e75fd4ae7642478823525b0a3212951f584af5:
 // TENSORS.md and GGUF-IMPORT.md (the latter supplies ordering, not HF transforms).
-const LAYERS: u64 = 48;
-const HIDDEN: u64 = 2560;
+//
+// Two size contracts share the same hybrid MoE+PLE+QSA+GDN layout:
+// Flash-Next (`qwen4_exp`) and Qwen4-35B-A3B (`qwen4_moe`).
+
 const STREAMS: u64 = 4;
-const HC_WIDTH: u64 = STREAMS * HIDDEN;
-const HC_RANK: u64 = 320;
 const VOCAB: u64 = 248320;
-const EXPERTS: u64 = 512;
-const EXPERT_WIDTH: u64 = 640;
 const NGRAM_PARTS: u64 = 128;
-const NGRAM_ROWS: u64 = 2500012;
-const NGRAM_WIDTH: u64 = 160;
 const VISION_BLOCKS: u64 = 27;
 const VISION_WIDTH: u64 = 1152;
 const VISION_INTERMEDIATE: u64 = 4304;
 const VISION_MERGED: u64 = 4608;
-const SOURCE_COUNT: usize = 1658;
-const MAIN_SOURCE_COUNT: usize = 1197;
-const MAIN_COUNT: usize = 2015;
+const HEAD_DIM: u64 = 256;
+const LINEAR_DIM: u64 = 128;
+const LINEAR_KEY_HEADS: u64 = 16;
+const INDEXER_QK_OUT: u64 = 640;
 const VISION_COUNT: usize = 333;
+
+// Flash-Next inventory locks (regression tests).
+const FLASH_SOURCE_COUNT: usize = 1658;
+const FLASH_MAIN_SOURCE_COUNT: usize = 1197;
+const FLASH_MAIN_COUNT: usize = 2015;
+// Qwen4-35B-A3B source inventory (HF index).
+const A3B_SOURCE_COUNT: usize = 1466;
+
 const HF_LANGUAGE_PREFIX: &str = "model.language_model.";
 const HF_NGRAM_PREFIX: &str =
     "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_";
@@ -54,76 +59,6 @@ const OPTIONAL_ASSETS: &[&str] = &[
     "video_preprocessor_config.json",
 ];
 
-// These are HF config values, including its one-based ple_layer_ids. In
-// particular, [2] here means HGN layers.1, not layers.2. Provenance such as
-// transformers_version is not a model constant and is deliberately not gated.
-const INTEGER_CONFIG: &[(&str, u64)] = &[
-    ("/image_token_id", 248056),
-    ("/video_token_id", 248057),
-    ("/vision_end_token_id", 248054),
-    ("/vision_start_token_id", 248053),
-    ("/text_config/bos_token_id", 248044),
-    ("/text_config/eos_token_id", 248044),
-    ("/text_config/full_attention_interval", 4),
-    ("/text_config/hc_count", STREAMS),
-    ("/text_config/hc_lowrank", HC_RANK),
-    ("/text_config/head_dim", 256),
-    ("/text_config/heads_per_ngram", 8),
-    ("/text_config/hidden_size", HIDDEN),
-    ("/text_config/indexer_budget", 2048),
-    ("/text_config/indexer_compress_ratio", 4),
-    ("/text_config/indexer_head_dim", 128),
-    ("/text_config/indexer_kv_heads", 1),
-    ("/text_config/indexer_n_heads", 4),
-    ("/text_config/linear_conv_kernel_dim", 4),
-    ("/text_config/linear_key_head_dim", 128),
-    ("/text_config/linear_num_key_heads", 16),
-    ("/text_config/linear_num_value_heads", 48),
-    ("/text_config/linear_value_head_dim", 128),
-    (
-        "/text_config/make_ngram_vocab_size_divisible_by",
-        NGRAM_PARTS,
-    ),
-    ("/text_config/max_position_embeddings", 262144),
-    ("/text_config/moe_intermediate_size", EXPERT_WIDTH),
-    ("/text_config/mtp/num_hidden_layers", 1),
-    ("/text_config/mtp/rope_theta", 10000000),
-    ("/text_config/mtp_num_hidden_layers", 1),
-    ("/text_config/ngram_size", 3),
-    ("/text_config/ngram_vocab_size_base", 20000000),
-    ("/text_config/num_attention_heads", 24),
-    ("/text_config/num_experts", EXPERTS),
-    ("/text_config/num_experts_per_tok", 10),
-    ("/text_config/num_hidden_layers", LAYERS),
-    ("/text_config/num_key_value_heads", 2),
-    ("/text_config/ple_conv_kernel_size", 4),
-    ("/text_config/ple_embed_dim", HIDDEN),
-    ("/text_config/rope_parameters/rope_theta", 10000000),
-    ("/text_config/shared_expert_intermediate_size", EXPERT_WIDTH),
-    ("/text_config/split_ngram_parts", NGRAM_PARTS),
-    ("/text_config/vocab_size", VOCAB),
-    ("/vision_config/depth", VISION_BLOCKS),
-    ("/vision_config/hidden_size", VISION_WIDTH),
-    ("/vision_config/in_channels", 3),
-    ("/vision_config/intermediate_size", VISION_INTERMEDIATE),
-    ("/vision_config/num_heads", 16),
-    ("/vision_config/num_position_embeddings", 2304),
-    ("/vision_config/out_hidden_size", HIDDEN),
-    ("/vision_config/patch_size", 16),
-    ("/vision_config/spatial_merge_size", 2),
-    ("/vision_config/temporal_patch_size", 2),
-];
-const STRING_CONFIG: &[(&str, &str)] = &[
-    ("/model_type", "qwen4_exp"),
-    ("/text_config/dtype", "bfloat16"),
-    ("/text_config/hidden_act", "silu"),
-    ("/text_config/mamba_ssm_dtype", "float32"),
-    ("/text_config/model_type", "qwen4_exp_text"),
-    ("/text_config/output_gate_type", "sigmoid"),
-    ("/text_config/rope_parameters/rope_type", "default"),
-    ("/vision_config/hidden_act", "gelu_pytorch_tanh"),
-    ("/vision_config/model_type", "qwen4_exp"),
-];
 const BOOL_CONFIG: &[(&str, bool)] = &[
     ("/language_model_only", false),
     ("/tie_word_embeddings", false),
@@ -145,6 +80,238 @@ const FLOAT_CONFIG: &[(&str, f64)] = &[
     ("/vision_config/initializer_range", 0.02),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelFamily {
+    FlashNext,
+    Qwen4A3b,
+}
+
+#[derive(Clone, Copy)]
+struct SizeSpec {
+    family: ModelFamily,
+    layers: u64,
+    hidden: u64,
+    hc_rank: u64,
+    experts: u64,
+    expert_width: u64,
+    ngram_rows: u64,
+    ngram_width: u64,
+    num_attention_heads: u64,
+    num_key_value_heads: u64,
+    linear_value_heads: u64,
+    make_ngram_divisible_by: u64,
+    max_position_embeddings: u64,
+    ngram_vocab_size_base: u64,
+    num_experts_per_tok: u64,
+}
+
+impl SizeSpec {
+    const fn flash_next() -> Self {
+        Self {
+            family: ModelFamily::FlashNext,
+            layers: 48,
+            hidden: 2560,
+            hc_rank: 320,
+            experts: 512,
+            expert_width: 640,
+            ngram_rows: 2500012,
+            ngram_width: 160,
+            num_attention_heads: 24,
+            num_key_value_heads: 2,
+            linear_value_heads: 48,
+            make_ngram_divisible_by: 128,
+            max_position_embeddings: 262144,
+            ngram_vocab_size_base: 20_000_000,
+            num_experts_per_tok: 10,
+        }
+    }
+
+    const fn qwen4_a3b() -> Self {
+        Self {
+            family: ModelFamily::Qwen4A3b,
+            layers: 40,
+            hidden: 2048,
+            hc_rank: 256,
+            experts: 256,
+            expert_width: 512,
+            ngram_rows: 1_250_028,
+            ngram_width: 128,
+            num_attention_heads: 16,
+            num_key_value_heads: 2,
+            linear_value_heads: 32,
+            make_ngram_divisible_by: 512,
+            max_position_embeddings: 1_048_576,
+            ngram_vocab_size_base: 10_000_000,
+            num_experts_per_tok: 8,
+        }
+    }
+
+    fn hc_width(self) -> u64 {
+        STREAMS * self.hidden
+    }
+    fn q_out(self) -> u64 {
+        2 * self.num_attention_heads * HEAD_DIM
+    }
+    fn kv_out(self) -> u64 {
+        self.num_key_value_heads * HEAD_DIM
+    }
+    fn o_in(self) -> u64 {
+        self.num_attention_heads * HEAD_DIM
+    }
+    fn linear_qkv(self) -> u64 {
+        (2 * LINEAR_KEY_HEADS + self.linear_value_heads) * LINEAR_DIM
+    }
+    fn linear_z(self) -> u64 {
+        self.linear_value_heads * LINEAR_DIM
+    }
+
+    fn architecture_name(self) -> &'static str {
+        match self.family {
+            ModelFamily::FlashNext => "qwen4_exp",
+            ModelFamily::Qwen4A3b => "qwen4_moe",
+        }
+    }
+
+    fn main_identity(self, profile: OutputProfile) -> &'static str {
+        match (self.family, profile) {
+            (ModelFamily::FlashNext, OutputProfile::V2) => "qwen3.8-flash-next-v2",
+            (ModelFamily::FlashNext, OutputProfile::Ht43) => "qwen3.8-flash-next-ht43",
+            (ModelFamily::FlashNext, OutputProfile::Ht4) => "qwen3.8-flash-next-ht4",
+            (ModelFamily::FlashNext, OutputProfile::Ht32) => "qwen3.8-flash-next-ht32",
+            (ModelFamily::Qwen4A3b, OutputProfile::V2) => "qwen4-35b-a3b-v2",
+            (ModelFamily::Qwen4A3b, OutputProfile::Ht43) => "qwen4-35b-a3b-ht43",
+            (ModelFamily::Qwen4A3b, OutputProfile::Ht4) => "qwen4-35b-a3b-ht4",
+            (ModelFamily::Qwen4A3b, OutputProfile::Ht32) => "qwen4-35b-a3b-ht32",
+        }
+    }
+
+    fn ngram_identity(self) -> &'static str {
+        match self.family {
+            ModelFamily::FlashNext => "qwen3.8-flash-next-ngram",
+            ModelFamily::Qwen4A3b => "qwen4-35b-a3b-ngram",
+        }
+    }
+
+    fn vision_identity(self) -> &'static str {
+        match self.family {
+            ModelFamily::FlashNext => "qwen3.8-flash-next-vision",
+            ModelFamily::Qwen4A3b => "qwen4-35b-a3b-vision",
+        }
+    }
+
+    fn ngram_filename(self) -> &'static str {
+        match self.family {
+            ModelFamily::FlashNext => "qwen38-flash-next-ngram.hgn",
+            ModelFamily::Qwen4A3b => "qwen4-35b-a3b-ngram.hgn",
+        }
+    }
+
+    fn vision_filename(self) -> &'static str {
+        match self.family {
+            ModelFamily::FlashNext => "qwen38-flash-next-vision.hgn",
+            ModelFamily::Qwen4A3b => "qwen4-35b-a3b-vision.hgn",
+        }
+    }
+
+    fn integer_config(self) -> Vec<(&'static str, u64)> {
+        vec![
+            ("/image_token_id", 248056),
+            ("/video_token_id", 248057),
+            ("/vision_end_token_id", 248054),
+            ("/vision_start_token_id", 248053),
+            ("/text_config/bos_token_id", 248044),
+            ("/text_config/eos_token_id", 248044),
+            ("/text_config/full_attention_interval", 4),
+            ("/text_config/hc_count", STREAMS),
+            ("/text_config/hc_lowrank", self.hc_rank),
+            ("/text_config/head_dim", HEAD_DIM),
+            ("/text_config/heads_per_ngram", 8),
+            ("/text_config/hidden_size", self.hidden),
+            ("/text_config/indexer_budget", 2048),
+            ("/text_config/indexer_compress_ratio", 4),
+            ("/text_config/indexer_head_dim", 128),
+            ("/text_config/indexer_kv_heads", 1),
+            ("/text_config/indexer_n_heads", 4),
+            ("/text_config/linear_conv_kernel_dim", 4),
+            ("/text_config/linear_key_head_dim", LINEAR_DIM),
+            ("/text_config/linear_num_key_heads", LINEAR_KEY_HEADS),
+            ("/text_config/linear_num_value_heads", self.linear_value_heads),
+            ("/text_config/linear_value_head_dim", LINEAR_DIM),
+            (
+                "/text_config/make_ngram_vocab_size_divisible_by",
+                self.make_ngram_divisible_by,
+            ),
+            ("/text_config/max_position_embeddings", self.max_position_embeddings),
+            ("/text_config/moe_intermediate_size", self.expert_width),
+            ("/text_config/mtp/num_hidden_layers", 1),
+            ("/text_config/mtp/rope_theta", 10000000),
+            ("/text_config/mtp_num_hidden_layers", 1),
+            ("/text_config/ngram_size", 3),
+            ("/text_config/ngram_vocab_size_base", self.ngram_vocab_size_base),
+            ("/text_config/num_attention_heads", self.num_attention_heads),
+            ("/text_config/num_experts", self.experts),
+            ("/text_config/num_experts_per_tok", self.num_experts_per_tok),
+            ("/text_config/num_hidden_layers", self.layers),
+            ("/text_config/num_key_value_heads", self.num_key_value_heads),
+            ("/text_config/ple_conv_kernel_size", 4),
+            ("/text_config/ple_embed_dim", self.hidden),
+            ("/text_config/rope_parameters/rope_theta", 10000000),
+            ("/text_config/shared_expert_intermediate_size", self.expert_width),
+            ("/text_config/split_ngram_parts", NGRAM_PARTS),
+            ("/text_config/vocab_size", VOCAB),
+            ("/vision_config/depth", VISION_BLOCKS),
+            ("/vision_config/hidden_size", VISION_WIDTH),
+            ("/vision_config/in_channels", 3),
+            ("/vision_config/intermediate_size", VISION_INTERMEDIATE),
+            ("/vision_config/num_heads", 16),
+            ("/vision_config/num_position_embeddings", 2304),
+            ("/vision_config/out_hidden_size", self.hidden),
+            ("/vision_config/patch_size", 16),
+            ("/vision_config/spatial_merge_size", 2),
+            ("/vision_config/temporal_patch_size", 2),
+        ]
+    }
+
+    fn string_config(self) -> Vec<(&'static str, &'static str)> {
+        let (model, text, vision) = match self.family {
+            ModelFamily::FlashNext => ("qwen4_exp", "qwen4_exp_text", "qwen4_exp"),
+            ModelFamily::Qwen4A3b => ("qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision"),
+        };
+        vec![
+            ("/model_type", model),
+            ("/text_config/dtype", "bfloat16"),
+            ("/text_config/hidden_act", "silu"),
+            ("/text_config/mamba_ssm_dtype", "float32"),
+            ("/text_config/model_type", text),
+            ("/text_config/output_gate_type", "sigmoid"),
+            ("/text_config/rope_parameters/rope_type", "default"),
+            ("/vision_config/hidden_act", "gelu_pytorch_tanh"),
+            ("/vision_config/model_type", vision),
+        ]
+    }
+
+    fn architecture_label(self) -> &'static str {
+        match self.family {
+            ModelFamily::FlashNext => "Qwen4ExpForConditionalGeneration",
+            ModelFamily::Qwen4A3b => "Qwen4MoeForConditionalGeneration",
+        }
+    }
+}
+
+fn detect_size(config: &Value) -> Result<SizeSpec> {
+    let arch = config
+        .pointer("/architectures/0")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match arch {
+        "Qwen4ExpForConditionalGeneration" => Ok(SizeSpec::flash_next()),
+        "Qwen4MoeForConditionalGeneration" => Ok(SizeSpec::qwen4_a3b()),
+        other => anyhow::bail!(
+            "unsupported /architectures[0] {other:?}; expected Qwen4Exp or Qwen4Moe Flash-family"
+        ),
+    }
+}
+
 pub fn plan(snapshot: &dyn TensorSource, options: &Options) -> Result<ConversionPlan> {
     let mut result = plan_contract(
         snapshot.config(),
@@ -156,19 +323,15 @@ pub fn plan(snapshot: &dyn TensorSource, options: &Options) -> Result<Conversion
     Ok(result)
 }
 
-fn validate_config(config: &Value) -> Result<()> {
-    require_strings(
-        config,
-        "/architectures",
-        &["Qwen4ExpForConditionalGeneration"],
-    )?;
-    for &(path, expected) in INTEGER_CONFIG {
+fn validate_config(config: &Value, size: SizeSpec) -> Result<()> {
+    require_strings(config, "/architectures", &[size.architecture_label()])?;
+    for (path, expected) in size.integer_config() {
         ensure!(
             config.pointer(path).and_then(Value::as_u64) == Some(expected),
             "config {path} must be the integer {expected}"
         );
     }
-    for &(path, expected) in STRING_CONFIG {
+    for (path, expected) in size.string_config() {
         ensure!(
             config.pointer(path).and_then(Value::as_str) == Some(expected),
             "config {path} must be {expected:?}"
@@ -208,8 +371,9 @@ fn validate_config(config: &Value) -> Result<()> {
         .and_then(Value::as_array)
         .context("config /text_config/layer_types must be an array")?;
     ensure!(
-        layer_types.len() == LAYERS as usize,
-        "config /text_config/layer_types must have {LAYERS} entries"
+        layer_types.len() == size.layers as usize,
+        "config /text_config/layer_types must have {} entries",
+        size.layers
     );
     for (layer, actual) in layer_types.iter().enumerate() {
         let expected = if layer % 4 == 3 {
@@ -297,7 +461,9 @@ struct SourceRequirement {
     dtype: SourceDtype,
 }
 
+
 struct Contract {
+    size: SizeSpec,
     sources: BTreeMap<String, SourceRequirement>,
     main: Vec<TensorPlan>,
     vision: Vec<TensorPlan>,
@@ -342,7 +508,12 @@ impl Contract {
         };
         self.add_source(source.clone(), shape, dtype);
         let rotation = match encoding {
-            Encoding::Ht | Encoding::Ht3 | Encoding::I4r => {
+            Encoding::Ht
+            | Encoding::Ht3
+            | Encoding::Ht2
+            | Encoding::HtPk16
+            | Encoding::Ht3Pk16
+            | Encoding::I4r => {
                 let base = name.strip_suffix(".weight").unwrap();
                 let experts = shape.len() == 3;
                 let su = if experts && base.ends_with(".gate_up_proj") {
@@ -400,30 +571,44 @@ impl Contract {
     }
 
     fn add_mixer(&mut self, prefix: &str, encoding: Encoding, block_inject: bool) {
+        let hc = self.size.hc_width();
+        let rank = self.size.hc_rank;
         self.add_main_group(
             prefix,
             &[
-                ("hc_norm.weight", &[HC_WIDTH], Encoding::Bf16),
-                (
-                    "input_mix_weight_down.weight",
-                    &[HC_RANK, HC_WIDTH],
-                    encoding,
-                ),
-                ("input_mix_weight_up.weight", &[HC_WIDTH, HC_RANK], encoding),
+                ("hc_norm.weight", &[hc], Encoding::Bf16),
+                ("input_mix_weight_down.weight", &[rank, hc], encoding),
+                ("input_mix_weight_up.weight", &[hc, rank], encoding),
             ],
         );
         if block_inject {
             self.add_main(
                 format!("{prefix}block_inject_weight.weight"),
-                &[STREAMS, HC_WIDTH],
+                &[STREAMS, hc],
                 encoding,
             );
         }
     }
 
+    fn ht4(&self) -> Encoding {
+        match self.size.family {
+            ModelFamily::Qwen4A3b => Encoding::HtPk16,
+            ModelFamily::FlashNext => Encoding::Ht,
+        }
+    }
+
+    fn ht3(&self) -> Encoding {
+        match self.size.family {
+            ModelFamily::Qwen4A3b => Encoding::Ht3Pk16,
+            ModelFamily::FlashNext => Encoding::Ht3,
+        }
+    }
+
     fn add_layer(&mut self, prefix: &str, full_attention: bool, mtp: bool, layer: u64) {
-        let dense = if mtp { Encoding::Q8G64 } else { Encoding::Ht };
-        let hyper = if mtp || self.profile == OutputProfile::Ht43 {
+        let s = self.size;
+        let h = s.hidden;
+        let dense = if mtp { Encoding::Q8G64 } else { self.ht4() };
+        let hyper = if mtp || self.profile.uses_q8_hyper() {
             Encoding::Q8G64
         } else {
             Encoding::Q6G64
@@ -434,30 +619,33 @@ impl Contract {
             self.add_main_group(
                 &format!("{prefix}self_attn."),
                 &[
-                    ("q_proj.weight", &[12288, HIDDEN], dense),
-                    ("k_proj.weight", &[512, HIDDEN], dense),
-                    ("v_proj.weight", &[512, HIDDEN], dense),
-                    ("o_proj.weight", &[HIDDEN, 6144], dense),
-                    ("q_norm.weight", &[256], Encoding::Bf16),
-                    ("k_norm.weight", &[256], Encoding::Bf16),
-                    ("indexer.index_qk_proj.weight", &[640, HIDDEN], dense),
+                    ("q_proj.weight", &[s.q_out(), h], dense),
+                    ("k_proj.weight", &[s.kv_out(), h], dense),
+                    ("v_proj.weight", &[s.kv_out(), h], dense),
+                    ("o_proj.weight", &[h, s.o_in()], dense),
+                    ("q_norm.weight", &[HEAD_DIM], Encoding::Bf16),
+                    ("k_norm.weight", &[HEAD_DIM], Encoding::Bf16),
+                    ("indexer.index_qk_proj.weight", &[INDEXER_QK_OUT, h], dense),
                     ("indexer.q_layernorm.weight", &[128], Encoding::Bf16),
                     ("indexer.k_layernorm.weight", &[128], Encoding::Bf16),
                 ],
             );
         } else {
+            let qkv = s.linear_qkv();
+            let z = s.linear_z();
+            let vh = s.linear_value_heads;
             self.add_main_group(
                 &format!("{prefix}linear_attn."),
                 &[
-                    ("in_proj_qkv.weight", &[10240, HIDDEN], dense),
-                    ("in_proj_z.weight", &[6144, HIDDEN], dense),
-                    ("in_proj_a.weight", &[48, HIDDEN], Encoding::Q4Cp),
-                    ("in_proj_b.weight", &[48, HIDDEN], Encoding::Q4Cp),
-                    ("out_proj.weight", &[HIDDEN, 6144], dense),
-                    ("conv1d.weight", &[10240, 1, 4], Encoding::Bf16),
-                    ("norm.weight", &[128], Encoding::Bf16),
-                    ("A_log", &[48], Encoding::Bf16),
-                    ("dt_bias", &[48], Encoding::Bf16),
+                    ("in_proj_qkv.weight", &[qkv, h], dense),
+                    ("in_proj_z.weight", &[z, h], dense),
+                    ("in_proj_a.weight", &[vh, h], Encoding::Q4Cp),
+                    ("in_proj_b.weight", &[vh, h], Encoding::Q4Cp),
+                    ("out_proj.weight", &[h, z], dense),
+                    ("conv1d.weight", &[qkv, 1, 4], Encoding::Bf16),
+                    ("norm.weight", &[LINEAR_DIM], Encoding::Bf16),
+                    ("A_log", &[vh], Encoding::Bf16),
+                    ("dt_bias", &[vh], Encoding::Bf16),
                 ],
             );
         }
@@ -465,41 +653,32 @@ impl Contract {
             Encoding::Q4Cp
         } else if self.profile == OutputProfile::V2 {
             Encoding::I4r
+        } else if self.profile == OutputProfile::Ht4 {
+            self.ht4()
+        } else if self.profile == OutputProfile::Ht32 {
+            if layer % 2 == 0 {
+                self.ht3()
+            } else {
+                // HT2 remains mul1-only experimental; A3B uses HT3 pk16 on even layers.
+                Encoding::Ht2
+            }
         } else if layer % 2 == 0 {
-            Encoding::Ht
+            self.ht4()
         } else {
-            Encoding::Ht3
+            self.ht3()
         };
+        let e = s.experts;
+        let w = s.expert_width;
         self.add_main_group(
             &format!("{prefix}mlp."),
             &[
-                ("gate.weight", &[EXPERTS, HIDDEN], Encoding::Bf16),
-                (
-                    "shared_expert.gate_proj.weight",
-                    &[EXPERT_WIDTH, HIDDEN],
-                    dense,
-                ),
-                (
-                    "shared_expert.up_proj.weight",
-                    &[EXPERT_WIDTH, HIDDEN],
-                    dense,
-                ),
-                (
-                    "shared_expert.down_proj.weight",
-                    &[HIDDEN, EXPERT_WIDTH],
-                    dense,
-                ),
-                ("shared_expert_gate.weight", &[1, HIDDEN], Encoding::Q4Cp),
-                (
-                    "experts.gate_up_proj.weight",
-                    &[EXPERTS, 2 * EXPERT_WIDTH, HIDDEN],
-                    expert,
-                ),
-                (
-                    "experts.down_proj.weight",
-                    &[EXPERTS, HIDDEN, EXPERT_WIDTH],
-                    expert,
-                ),
+                ("gate.weight", &[e, h], Encoding::Bf16),
+                ("shared_expert.gate_proj.weight", &[w, h], dense),
+                ("shared_expert.up_proj.weight", &[w, h], dense),
+                ("shared_expert.down_proj.weight", &[h, w], dense),
+                ("shared_expert_gate.weight", &[1, h], Encoding::Q4Cp),
+                ("experts.gate_up_proj.weight", &[e, 2 * w, h], expert),
+                ("experts.down_proj.weight", &[e, h, w], expert),
             ],
         );
     }
@@ -535,38 +714,37 @@ fn signs(name: &str, count: u64) -> TensorPlan {
 }
 
 // Construct from model constants only, never from the input's names or count.
-fn expected_contract(profile: OutputProfile) -> Contract {
+fn expected_contract(profile: OutputProfile, size: SizeSpec) -> Contract {
     let mut contract = Contract {
+        size,
         sources: BTreeMap::new(),
-        main: Vec::with_capacity(MAIN_COUNT),
+        main: Vec::new(),
         vision: Vec::with_capacity(VISION_COUNT),
         ngram_shards: Vec::with_capacity(NGRAM_PARTS as usize),
         profile,
     };
-    contract.add_main(
-        "embed_tokens.weight".into(),
-        &[VOCAB, HIDDEN],
-        Encoding::Q4Cp,
-    );
-    contract.add_main("lm_head.weight".into(), &[VOCAB, HIDDEN], Encoding::Ht);
-    let hyper = if profile == OutputProfile::Ht43 {
+    let h = size.hidden;
+    let hc = size.hc_width();
+    contract.add_main("embed_tokens.weight".into(), &[VOCAB, h], Encoding::Q4Cp);
+    contract.add_main("lm_head.weight".into(), &[VOCAB, h], contract.ht4());
+    let hyper = if profile.uses_q8_hyper() {
         Encoding::Q8G64
     } else {
         Encoding::Q6G64
     };
     contract.add_mixer("hyper_connection_mixer.", hyper, false);
-    for layer in 0..LAYERS {
+    for layer in 0..size.layers {
         contract.add_layer(&format!("layers.{layer}."), layer % 4 == 3, false, layer);
     }
     contract.add_main_group(
         "layers.1.ple.",
         &[
-            ("key_proj.weight", &[HC_WIDTH, HIDDEN], Encoding::Bf16),
-            ("value_proj.weight", &[HIDDEN, HIDDEN], Encoding::Bf16),
-            ("conv1d.weight", &[HC_WIDTH, 1, 4], Encoding::Bf16),
-            ("norm_key.weight", &[HC_WIDTH], Encoding::Bf16),
-            ("norm_query.weight", &[HC_WIDTH], Encoding::Bf16),
-            ("norm_conv.weight", &[HC_WIDTH], Encoding::Bf16),
+            ("key_proj.weight", &[hc, h], Encoding::Bf16),
+            ("value_proj.weight", &[h, h], Encoding::Bf16),
+            ("conv1d.weight", &[hc, 1, 4], Encoding::Bf16),
+            ("norm_key.weight", &[hc], Encoding::Bf16),
+            ("norm_query.weight", &[hc], Encoding::Bf16),
+            ("norm_conv.weight", &[hc], Encoding::Bf16),
             ("ple_embedding.layer_multipliers", &[3], Encoding::I64),
             ("ple_embedding.ngram_heads_offsets", &[16], Encoding::I64),
             (
@@ -580,7 +758,7 @@ fn expected_contract(profile: OutputProfile) -> Contract {
         let source = format!("{HF_NGRAM_PREFIX}{shard}.weight");
         contract.add_source(
             source.clone(),
-            &[NGRAM_ROWS, NGRAM_WIDTH],
+            &[size.ngram_rows, size.ngram_width],
             SourceDtype::Bf16,
         );
         contract.ngram_shards.push(source);
@@ -588,10 +766,10 @@ fn expected_contract(profile: OutputProfile) -> Contract {
     contract.add_main_group(
         "mtp.",
         &[
-            ("fc_embedding.weight", &[HIDDEN, HIDDEN], Encoding::Q8G64),
-            ("fc_hidden.weight", &[HIDDEN, HIDDEN], Encoding::Q8G64),
-            ("pre_fc_norm_embedding.weight", &[HIDDEN], Encoding::Bf16),
-            ("pre_fc_norm_hidden.weight", &[HC_WIDTH], Encoding::Bf16),
+            ("fc_embedding.weight", &[h, h], Encoding::Q8G64),
+            ("fc_hidden.weight", &[h, h], Encoding::Q8G64),
+            ("pre_fc_norm_embedding.weight", &[h], Encoding::Bf16),
+            ("pre_fc_norm_hidden.weight", &[hc], Encoding::Bf16),
         ],
     );
     contract.add_mixer("mtp.hyper_connection_mixer.", Encoding::Q8G64, false);
@@ -609,9 +787,9 @@ fn expected_contract(profile: OutputProfile) -> Contract {
         ("visual.merger.linear_fc1.bias", &[VISION_MERGED][..]),
         (
             "visual.merger.linear_fc2.weight",
-            &[HIDDEN, VISION_MERGED][..],
+            &[h, VISION_MERGED][..],
         ),
-        ("visual.merger.linear_fc2.bias", &[HIDDEN][..]),
+        ("visual.merger.linear_fc2.bias", &[h][..]),
     ] {
         contract.add_vision(name.into(), shape);
     }
@@ -648,21 +826,32 @@ fn plan_contract(
     kind: SourceKind,
     profile: OutputProfile,
 ) -> Result<ConversionPlan> {
-    validate_config(config)?;
-    let mut contract = expected_contract(profile);
-    ensure!(
-        contract.sources.len() == SOURCE_COUNT
-            && contract.main.len() == MAIN_COUNT
-            && contract.vision.len() == VISION_COUNT
-            && contract.ngram_shards.len() == NGRAM_PARTS as usize
-            && contract
-                .main
-                .iter()
-                .filter(|tensor| matches!(&tensor.origin, Origin::Tensor { .. }))
-                .count()
-                == MAIN_SOURCE_COUNT,
-        "internal fixed architecture contract is inconsistent"
-    );
+    let size = detect_size(config)?;
+    validate_config(config, size)?;
+    let mut contract = expected_contract(profile, size);
+    let main_sources = contract
+        .main
+        .iter()
+        .filter(|tensor| matches!(&tensor.origin, Origin::Tensor { .. }))
+        .count();
+    match size.family {
+        ModelFamily::FlashNext => ensure!(
+            contract.sources.len() == FLASH_SOURCE_COUNT
+                && contract.main.len() == FLASH_MAIN_COUNT
+                && contract.vision.len() == VISION_COUNT
+                && contract.ngram_shards.len() == NGRAM_PARTS as usize
+                && main_sources == FLASH_MAIN_SOURCE_COUNT,
+            "internal fixed architecture contract is inconsistent"
+        ),
+        ModelFamily::Qwen4A3b => ensure!(
+            contract.sources.len() == A3B_SOURCE_COUNT
+                && contract.vision.len() == VISION_COUNT
+                && contract.ngram_shards.len() == NGRAM_PARTS as usize,
+            "internal Qwen4-35B-A3B architecture contract is inconsistent \
+             (sources {}, expected {A3B_SOURCE_COUNT})",
+            contract.sources.len()
+        ),
+    }
     for (name, expected) in &contract.sources {
         let actual = tensors
             .get(name)
@@ -697,11 +886,6 @@ fn plan_contract(
             "unexpected source tensor {name}"
         );
     }
-    // HF already uses zero-centred gains, grouped DeltaNet heads and A_log.
-    // Origins deliberately request the original values: no GGUF offset,
-    // logarithm or head permutation is applicable. Rank-5 vision patch weights
-    // flatten in row-major order without changing the values. PLE i64 contents
-    // (including hash bounds) are checked during conversion, not metadata planning.
     for tensor in &mut contract.main {
         if let Origin::Tensor { name } = &tensor.origin {
             if tensors[name].dtype == Dtype::F32
@@ -714,23 +898,19 @@ fn plan_contract(
     canonical_sort(&mut contract.main);
     canonical_sort(&mut contract.vision);
     Ok(ConversionPlan {
-        architecture: "qwen4_exp".into(),
+        architecture: size.architecture_name().into(),
         files: vec![
             ContainerPlan {
                 filename: "model.hgn".into(),
-                identity: match profile {
-                    OutputProfile::V2 => "qwen3.8-flash-next-v2",
-                    OutputProfile::Ht43 => "qwen3.8-flash-next-ht43",
-                }
-                .into(),
+                identity: size.main_identity(profile).into(),
                 tensors: contract.main,
             },
             ContainerPlan {
-                filename: "qwen38-flash-next-ngram.hgn".into(),
-                identity: "qwen3.8-flash-next-ngram".into(),
+                filename: size.ngram_filename().into(),
+                identity: size.ngram_identity().into(),
                 tensors: vec![TensorPlan {
                     name: "layers.1.ple.ngram_embedding.weight".into(),
-                    shape: vec![NGRAM_PARTS, NGRAM_ROWS, NGRAM_WIDTH],
+                    shape: vec![NGRAM_PARTS, size.ngram_rows, size.ngram_width],
                     encoding: Encoding::Fp8G128,
                     origin: Origin::Ngram {
                         shards: contract.ngram_shards,
@@ -739,14 +919,15 @@ fn plan_contract(
                 }],
             },
             ContainerPlan {
-                filename: "qwen38-flash-next-vision.hgn".into(),
-                identity: "qwen3.8-flash-next-vision".into(),
+                filename: size.vision_filename().into(),
+                identity: size.vision_identity().into(),
                 tensors: contract.vision,
             },
         ],
         assets: Vec::new(),
     })
 }
+
 
 fn numbered_suffix(name: &str) -> Option<(u64, &str)> {
     let (number, suffix) = name.split_once('.')?;
@@ -871,7 +1052,7 @@ mod tests {
     }
 
     fn metadata() -> BTreeMap<String, TensorInfo> {
-        expected_contract(OutputProfile::V2)
+        expected_contract(OutputProfile::V2, SizeSpec::flash_next())
             .sources
             .into_iter()
             .map(|(name, expected)| {
@@ -1271,28 +1452,29 @@ mod tests {
     #[test]
     fn every_fixed_configuration_value_is_required() {
         let valid = config();
-        validate_config(&valid).unwrap();
-        for &(path, value) in INTEGER_CONFIG {
+        validate_config(&valid, SizeSpec::flash_next()).unwrap();
+        let flash = SizeSpec::flash_next();
+        for (path, value) in flash.integer_config() {
             let mut invalid = valid.clone();
             *invalid.pointer_mut(path).unwrap() = json!(value + 1);
-            assert!(validate_config(&invalid).is_err(), "{path}");
+            assert!(validate_config(&invalid, flash).is_err(), "{path}");
             *invalid.pointer_mut(path).unwrap() = Value::Null;
-            assert!(validate_config(&invalid).is_err(), "missing {path}");
+            assert!(validate_config(&invalid, flash).is_err(), "missing {path}");
         }
-        for &(path, _) in STRING_CONFIG {
+        for (path, _) in flash.string_config() {
             let mut invalid = valid.clone();
             *invalid.pointer_mut(path).unwrap() = json!("unsupported");
-            assert!(validate_config(&invalid).is_err(), "{path}");
+            assert!(validate_config(&invalid, flash).is_err(), "{path}");
         }
         for &(path, value) in BOOL_CONFIG {
             let mut invalid = valid.clone();
             *invalid.pointer_mut(path).unwrap() = json!(!value);
-            assert!(validate_config(&invalid).is_err(), "{path}");
+            assert!(validate_config(&invalid, SizeSpec::flash_next()).is_err(), "{path}");
         }
         for &(path, value) in FLOAT_CONFIG {
             let mut invalid = valid.clone();
             *invalid.pointer_mut(path).unwrap() = json!(value + 1.0);
-            assert!(validate_config(&invalid).is_err(), "{path}");
+            assert!(validate_config(&invalid, SizeSpec::flash_next()).is_err(), "{path}");
         }
         for (path, wrong) in [
             ("/architectures", json!(["Qwen3_5ForConditionalGeneration"])),
@@ -1312,17 +1494,17 @@ mod tests {
         ] {
             let mut invalid = valid.clone();
             *invalid.pointer_mut(path).unwrap() = wrong;
-            assert!(validate_config(&invalid).is_err(), "{path}");
+            assert!(validate_config(&invalid, SizeSpec::flash_next()).is_err(), "{path}");
         }
         let mut invalid = valid.clone();
         invalid["text_config"]["layer_types"]
             .as_array_mut()
             .unwrap()
             .pop();
-        assert!(validate_config(&invalid).is_err());
+        assert!(validate_config(&invalid, SizeSpec::flash_next()).is_err());
         let mut invalid = valid;
         invalid["quantization_config"] = json!({"quant_method": "awq"});
-        assert!(validate_config(&invalid).is_err());
+        assert!(validate_config(&invalid, SizeSpec::flash_next()).is_err());
     }
 
     #[test]
@@ -1358,6 +1540,42 @@ mod tests {
         assert_eq!(
             tensors.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
             expected
+        );
+    }
+
+    #[test]
+    fn a3b_ht4_trunk_and_experts_use_pk16_variants() {
+        assert_eq!(Encoding::HtPk16.variant(), 0x1308);
+        assert_eq!(Encoding::Ht3Pk16.variant(), 0x1306);
+        assert_eq!(
+            Encoding::HtPk16.ht_codebook_table().unwrap().len(),
+            65536
+        );
+        let contract = expected_contract(OutputProfile::Ht4, SizeSpec::qwen4_a3b());
+        assert_eq!(
+            tensor(&contract.main, "lm_head.weight").encoding,
+            Encoding::HtPk16
+        );
+        assert_eq!(
+            tensor(&contract.main, "layers.0.mlp.experts.down_proj.weight").encoding,
+            Encoding::HtPk16
+        );
+        assert_eq!(
+            tensor(
+                &contract.main,
+                "layers.0.mlp.experts.gate_up_proj.weight"
+            )
+            .encoding,
+            Encoding::HtPk16
+        );
+        assert!(contract
+            .main
+            .iter()
+            .filter(|t| t.encoding.ht_bits() == Some(4))
+            .all(|t| t.encoding == Encoding::HtPk16));
+        assert_eq!(
+            OutputProfile::Ht4.policy_for_architecture("qwen4_moe"),
+            "bf16-hgn-ht4-pk16-rtn-nf4-signed-rms-trellis-v1"
         );
     }
 

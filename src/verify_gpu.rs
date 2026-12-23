@@ -829,6 +829,7 @@ mod tests {
                         if tiles == 8 { None } else { Some(offset == 8) },
                         &su[band * cols..(band + 1) * cols],
                         &sv[band * 128..(band + 1) * 128],
+                        &VERIFICATION_HT_CODEBOOK,
                     )
                     .unwrap(),
                 );

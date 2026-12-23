@@ -678,6 +678,7 @@ impl PayloadVerifier<'_> {
             let decoded = if let Some(bits) = tensor.encoding.ht_bits() {
                 decode_ht_for_verification(
                     self.decode_backend,
+                    tensor.encoding,
                     &block.codes,
                     bits,
                     cols,
@@ -787,6 +788,7 @@ impl PayloadVerifier<'_> {
                     let (su, sv) = verification_rotation_slice(tensor, &self.rotations, row, 128)?;
                     let decoded = decode_ht_for_verification(
                         self.decode_backend,
+                        tensor.encoding,
                         &bytes,
                         bits,
                         cols,
@@ -994,6 +996,7 @@ pub(crate) static VERIFICATION_HT_CODEBOOK: std::sync::LazyLock<Vec<f32>> =
 
 fn decode_ht_for_verification(
     backend: DecodeBackend,
+    encoding: Encoding,
     bytes: &[u8],
     bits: usize,
     cols: usize,
@@ -1001,8 +1004,11 @@ fn decode_ht_for_verification(
     su: &[f32],
     sv: &[f32],
 ) -> Result<Vec<f32>> {
+    let codebook = encoding
+        .ht_codebook_table()
+        .context("HT verification requires an HT encoding")?;
     match backend {
-        DecodeBackend::Cpu => decode_ht_independent(bytes, bits, cols, paired, su, sv),
+        DecodeBackend::Cpu => decode_ht_independent(bytes, bits, cols, paired, su, sv, codebook),
         DecodeBackend::Hip | DecodeBackend::Cuda => verify_gpu::decode_ht(
             backend,
             bytes,
@@ -1013,7 +1019,7 @@ fn decode_ht_for_verification(
             sv,
             if paired.is_some() { 16 } else { 8 },
             if paired == Some(true) { 8 } else { 0 },
-            &VERIFICATION_HT_CODEBOOK,
+            codebook,
         ),
     }
 }
@@ -1028,8 +1034,12 @@ pub(crate) fn decode_ht_independent(
     paired: Option<bool>,
     su: &[f32],
     sv: &[f32],
+    codebook: &[f32],
 ) -> Result<Vec<f32>> {
-    ensure!(bits == 3 || bits == 4, "invalid HT verifier width");
+    ensure!(
+        bits == 2 || bits == 3 || bits == 4,
+        "invalid HT verifier width"
+    );
     ensure!(
         cols > 0 && cols % 128 == 0 && su.len() == cols && sv.len() == 128,
         "invalid HT verifier geometry"
@@ -1059,7 +1069,7 @@ pub(crate) fn decode_ht_independent(
                 u32::from_le_bytes(bytes[base + 4 * next..base + 4 * next + 4].try_into()?);
             let state =
                 (((u64::from(first) << 32) | u64::from(second)) >> (48 - start % 32)) as u16;
-            stored[row * cols + col] = f64::from(VERIFICATION_HT_CODEBOOK[state as usize]);
+            stored[row * cols + col] = f64::from(codebook[state as usize]);
         }
     }
     // Sylvester H * M * H, normalized once by 128. Alternate axis passes
@@ -1184,7 +1194,14 @@ fn check_quant_metadata(
             );
             Ok(scale)
         }
-        Encoding::Q8G64 | Encoding::Q6G64 | Encoding::Ht | Encoding::Ht3 | Encoding::I4r => Ok(1.0),
+        Encoding::Q8G64
+        | Encoding::Q6G64
+        | Encoding::Ht
+        | Encoding::Ht3
+        | Encoding::Ht2
+        | Encoding::HtPk16
+        | Encoding::Ht3Pk16
+        | Encoding::I4r => Ok(1.0),
         _ => bail!("not a quantized matrix encoding"),
     }
 }
@@ -1235,10 +1252,16 @@ fn read_block(
                 .checked_mul(layout.scale_row_stride)
                 .context("scale size overflow")?,
         ),
-        Encoding::Ht => (first / 2, count / 2, 0, 0),
-        Encoding::Ht3 => (
+        Encoding::Ht | Encoding::HtPk16 => (first / 2, count / 2, 0, 0),
+        Encoding::Ht3 | Encoding::Ht3Pk16 => (
             first.checked_mul(3).context("HT3 offset overflow")? / 8,
             count.checked_mul(3).context("HT3 size overflow")? / 8,
+            0,
+            0,
+        ),
+        Encoding::Ht2 => (
+            first.checked_mul(2).context("HT2 offset overflow")? / 8,
+            count.checked_mul(2).context("HT2 size overflow")? / 8,
             0,
             0,
         ),

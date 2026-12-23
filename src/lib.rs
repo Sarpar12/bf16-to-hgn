@@ -1,6 +1,7 @@
 pub mod architecture;
 pub mod codec;
 pub mod container;
+pub mod ht_codebook;
 pub mod conversion;
 mod gguf_decode;
 pub mod gguf_source;

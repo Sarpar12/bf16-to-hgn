@@ -1,10 +1,14 @@
-# HF / HGN / GGUF → native v2 or HT43 HGN
+# HF / HGN / GGUF → native v2, HT43, HT4, or experimental HT32 HGN
 
-A standalone Rust CLI with a vendored C++ trellis encoder. The default
-output profile remains **v2**; `--profile ht43` selects the native HT43
-store/layout contract. All weights come from the supplied inputs: no stock
-checkpoint, MTP head, vision tower, n-gram table, learned codebook, or hidden
-calibration data is substituted.
+Local fork of `bf16-to-hgn` for HT4 / HT32 expert profiles. A standalone Rust
+CLI with a vendored C++ trellis encoder. The default output profile remains
+**v2**; `--profile ht43` keeps even-layer HT4 / odd-layer HT3 experts;
+`--profile ht4` encodes **every** routed trunk expert as HT4 (no HT3);
+`--profile ht32` is **experimental** (HT43 minus one bit: even HT3 / odd HT2;
+store variant `0x1204` for HT2 until peonist publishes an official id). All
+weights come from the supplied inputs: no stock checkpoint, MTP head, vision
+tower, n-gram table, learned codebook, or hidden calibration data is
+substituted.
 
 ## Support boundary
 
@@ -21,11 +25,12 @@ and unsupported encodings fail before output publication.
   heads are already in canonical training order; no GGUF-style transform
   is applied. The rank-five vision patch kernel is flattened row-major.
 - **HGN:** a model file or directory containing one model, with identity
-  `qwen3.8-flash-next-v2` or `qwen3.8-flash-next-ht43`, container version
-  1 or 2. Native append-only r2 files are supported: live payloads may be
-  out of table order, with unreachable old payloads/gaps. Live spans must
-  remain valid, aligned, disjoint and within the declared actual file size.
-  Separate overlay application is not supported.
+  `qwen3.8-flash-next-v2`, `qwen3.8-flash-next-ht43`,
+  `qwen3.8-flash-next-ht4`, or experimental `qwen3.8-flash-next-ht32`,
+  container version 1 or 2. Native append-only r2 files are supported: live
+  payloads may be out of table order, with unreachable old payloads/gaps.
+  Live spans must remain valid, aligned, disjoint and within the declared
+  actual file size. Separate overlay application is not supported.
 - **GGUF:** little-endian v2/v3 files with `general.architecture=qwen4exp`
   and compatible fixed Flash-Next metadata. Split filenames
   `model-00001-of-00003.gguf` discover all numbered siblings; any shard may
@@ -47,8 +52,9 @@ types. Decode is still the hand-rolled Rust path in `src/gguf_decode.rs` (plus
 
 Supported **native HGN store/variant pairs, exhaustively**:
 BF16 `0/0`, F32 `1/0`, F16 `2/0`, I64 `4/0`, Q4C-P `5/2`,
-Q8G64 `7/0`, FP8G `10/0` (stacked n-gram table only), HT3 `16/0x1206`,
-HT4 `16/0x1208`, I4R `23/128`, Q6G64 `24/64`. Other pairs are rejected,
+Q8G64 `7/0`, FP8G `10/0` (stacked n-gram table only), HT2 `16/0x1204`
+(experimental), HT3 `16/0x1206`, HT4 `16/0x1208`, I4R `23/128`, Q6G64 `24/64`.
+Other pairs are rejected,
 including I32, Q8S32, Q6_K, IQ4_NL, Q4A/Q5A and GGUF-native n-gram stores
 inside HGN. GGUF type support does **not** imply support for the corresponding
 direct-import HGN store.
@@ -190,14 +196,16 @@ qualify different toolchains/devices separately.
 ## Commands
 
 `--source-format hf|hgn|gguf` is optional when the index/file magic is
-unambiguous. `inspect`, `plan` and `convert` accept `--profile v2|ht43`;
+unambiguous. `inspect`, `plan` and `convert` accept `--profile v2|ht43|ht4|ht32`;
 omitting it selects v2. `verify` derives the profile and encoding options
 from `conversion-manifest.json`, not a CLI profile override.
 
 `convert --i4r-backend cpu|hip|cuda` selects I4R forward rotation and quantization
 independently of `--ht-backend cpu|hip|cuda`. Both encoder defaults are CPU,
 even in GPU-feature builds. `--profile v2` uses I4R routed trunk experts;
-`--profile ht43` retains its HT3/HT4 routed-expert policy. Backend choices
+`--profile ht43` retains its HT3/HT4 routed-expert policy; `--profile ht4`
+keeps that layout but encodes all routed trunk experts as HT4; `--profile ht32`
+is experimental (even HT3 / odd HT2). Backend choices
 do not change codecs, profile or HT beam width. `plan` and `inspect` can
 describe these choices without loading a GPU.
 
@@ -492,13 +500,14 @@ be qualified separately on a safe host/outage before deployment.
 
 ## Output profiles and preservation
 
-| Contract | v2 (default) | HT43 (`--profile ht43`) |
-| --- | --- | --- |
-| Main identity | `qwen3.8-flash-next-v2` | `qwen3.8-flash-next-ht43` |
-| Routed trunk experts | I4R | HT4 in zero-based even layers, HT3 in odd layers; both gate/up and down |
-| Trunk hyper-connection mixers | Q6G64 | Q8G64 |
-| Other trunk codecs | Existing v2 policy | Same as v2 |
-| MTP, n-gram, vision | Existing v2 policy | Same codec/layout policy as v2 |
+| Contract | v2 (default) | HT43 (`--profile ht43`) | HT4 (`--profile ht4`) | HT32 (`--profile ht32`, experimental) |
+| --- | --- | --- | --- | --- |
+| Main identity | `qwen3.8-flash-next-v2` | `qwen3.8-flash-next-ht43` | `qwen3.8-flash-next-ht4` | `qwen3.8-flash-next-ht32` |
+| Routed trunk experts | I4R | HT4 even / HT3 odd | HT4 every layer | HT3 even / HT2 odd |
+| Trunk hyper-connection mixers | Q6G64 | Q8G64 | Q8G64 | Q8G64 |
+| Other trunk codecs | Existing v2 policy | Same as v2 | Same as HT43 | Same as HT43 |
+| MTP, n-gram, vision | Existing v2 policy | Same as v2 | Same as HT43 | Same as HT43 |
+| Policy string | v2 default | `…-ht43-…` | `…-ht4-…` | `bf16-hgn-ht32-rtn-nf4-signed-rms-trellis-v1` |
 
 Both profiles retain Q4C-P embeddings/small projections, HT4 trunk dense
 matrices and LM head, BF16 gates/norms/vision, exact PLE I64, and source F32
@@ -549,7 +558,8 @@ of reproducibility matters.
   actual zero row has scale zero. The native fixed-codebook two-pass
   boundary-fixed trellis beam search encodes 128-row bands with four or
   three bits respectively. The default beam is 128. This is approximate,
-  not a global optimality claim. HT3 is used only for HT43 odd-layer experts.
+  not a global optimality claim. HT3 is used for HT43 odd-layer and HT32
+  even-layer experts; HT2 (experimental, variant `0x1204`) for HT32 odd layers.
 - **I4R:** all routed experts of a layer share its four sign vectors.
   Independently rotated 128-row bands use signed extreme/8 scales and
   multipliers `[1, .97, .94, .91, .88, .85]`, rounded to F16 before

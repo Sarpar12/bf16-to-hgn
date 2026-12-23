@@ -97,8 +97,9 @@ pub(crate) fn encoding_name(encoding: Encoding) -> &'static str {
         Encoding::Q8G64 => "Q8G64",
         Encoding::Q6G64 => "Q6G64",
         Encoding::Fp8G128 => "FP8G128",
-        Encoding::Ht => "HT4",
-        Encoding::Ht3 => "HT3",
+        Encoding::Ht | Encoding::HtPk16 => "HT4",
+        Encoding::Ht3 | Encoding::Ht3Pk16 => "HT3",
+        Encoding::Ht2 => "HT2",
         Encoding::I4r => "I4R",
     }
 }
