@@ -571,7 +571,7 @@ template<int Bits> struct BlockState {
     // replay reuses the same memory for exact selection.
     union {
         WarpSelect select;
-        unsigned histogram[256];
+        unsigned histogram[2][256];
         Path survivors[kMaxBeam];
     };
     uint16_t exact_rank[kMaxBeam];
@@ -918,6 +918,7 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
         all_bits &= __shfl_xor_sync(0xffffffffU, all_bits, distance);
     }
 #endif
+    shared.histogram[0][thread] = 0;
     if (thread == 0) {
         shared.cost_or = 0;
         shared.cost_and = ~0U;
@@ -933,29 +934,33 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
     int shift = keep_all ? 31 : 32 - __clz(shared.cost_or ^ shared.cost_and);
     unsigned high = shared.cost_or >> shift;
     unsigned rank = unsigned(count - 1);
+    int plane = 0;
     while (!keep_all && shift > 0) {
         const int width = shift < 8 ? shift : 8;
         shift -= width;
         const unsigned mask = (1U << width) - 1U;
-        shared.histogram[thread] = 0;
-        __syncthreads();
+        // Clear the other plane while accumulating this digit. The rank
+        // publication barrier also orders the clear before the next digit.
+        unsigned *histogram = shared.histogram[plane];
+        plane ^= 1;
+        shared.histogram[plane][thread] = 0;
         #pragma unroll
         for (int index = 0; index < rounds; ++index) {
             const unsigned value = load(index);
             if ((value >> (shift + width)) == high)
-                atomicAdd(&shared.histogram[(value >> shift) & mask], 1U);
+                atomicAdd(&histogram[(value >> shift) & mask], 1U);
         }
         __syncthreads();
         if (thread < warpSize) {
             // Eight bins per lane in ascending order; find the bin holding rank.
             unsigned local = 0;
-            for (int bin = lane * 8; bin < lane * 8 + 8; ++bin) local += shared.histogram[bin];
+            for (int bin = lane * 8; bin < lane * 8 + 8; ++bin) local += histogram[bin];
             const unsigned inclusive = warp_inclusive_sum(local);
             const unsigned exclusive = inclusive - local;
             if (rank >= exclusive && rank < inclusive) {
                 unsigned before_bin = exclusive;
                 for (int bin = lane * 8; bin < lane * 8 + 8; ++bin) {
-                    const unsigned here = shared.histogram[bin];
+                    const unsigned here = histogram[bin];
                     if (rank < before_bin + here) {
                         shared.digit = bin;
                         shared.rank = int(rank - before_bin);
@@ -969,7 +974,7 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
         __syncthreads();
         high = (high << width) | unsigned(shared.digit);
         rank = unsigned(shared.rank);
-        // The next histogram-clear barrier precedes any new digit/rank writes.
+        // The next accumulation barrier precedes any new digit/rank writes.
         if (shared.stop) break;
     }
 
