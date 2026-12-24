@@ -101,6 +101,27 @@ fn paired_stream_encode_and_independent_verify_cover_canonical_source_order() {
         .unwrap();
         assert_eq!(hash, snapshot.hash_tensor("expert").unwrap());
         writer.finish().unwrap();
+        if encoding == Encoding::Ht5Pk16 {
+            // Exercise the same bounded producer/consumer path without a
+            // device. Two experts must preserve both source and payload order.
+            let piped_path = directory.path().join("pipelined.hgn");
+            let mut piped = Writer::create(&piped_path, &plan).unwrap();
+            let piped_hash = encode_gate_up(
+                &snapshot,
+                &snapshot.tensors["expert"],
+                &logical,
+                0,
+                &mut piped,
+                &vectors,
+                &options,
+                &Progress::disabled().stage("fixture", 0, Unit::Values),
+                4,
+            )
+            .unwrap();
+            piped.finish().unwrap();
+            assert_eq!(piped_hash, hash);
+            assert_eq!(fs::read(piped_path).unwrap(), fs::read(&path).unwrap());
+        }
         let mut reader = container::Reader::open(&path).unwrap();
         let tile_bytes = 32 * encoding.ht_bits().unwrap();
         let pair_bytes = 256 * cols * encoding.ht_bits().unwrap() / 8;

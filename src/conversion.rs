@@ -668,8 +668,15 @@ fn encode_tensor(
         && tensor.shape.len() == 3
         && tensor.name.ends_with(".gate_up_proj.weight")
     {
+        let pairs = if tensor.encoding == Encoding::Ht5Pk16
+            && options.ht_backend == codec::HtBackend::Cuda
+        {
+            4
+        } else {
+            1
+        };
         return encode_gate_up(
-            snapshot, info, tensor, index, writer, vectors, options, stage,
+            snapshot, info, tensor, index, writer, vectors, options, stage, pairs,
         );
     }
     let (rows, cols) = rows_cols(&tensor.shape)?;
@@ -881,6 +888,13 @@ fn conversion_work(
     Ok(estimate)
 }
 
+struct GateUpBatch {
+    gate_row: usize,
+    rows: usize,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+}
+
 fn encode_gate_up(
     snapshot: &dyn TensorSource,
     info: &TensorInfo,
@@ -890,6 +904,7 @@ fn encode_gate_up(
     vectors: &BTreeMap<String, Vec<f32>>,
     options: &Options,
     stage: &Stage,
+    max_pairs: usize,
 ) -> Result<String> {
     let class = WorkClass::encode(tensor.encoding, options.ht_backend, options.i4r_backend, options.q4cp_backend);
     let experts = usize::try_from(tensor.shape[0])?;
@@ -903,11 +918,8 @@ fn encode_gate_up(
     let pair_bytes = codec::payload_layout(tensor.encoding, 256, cols)?.len;
     // Four gate/up pairs cover one Qwen4 HT5 expert. Keep both planes
     // within the host value budget and never span an expert boundary.
-    let batch_rows = if tensor.encoding == Encoding::Ht5Pk16 && options.ht_backend == codec::HtBackend::Cuda {
-        (HT_GPU_BATCH_VALUES / cols / (2 * MATRIX_ROWS)).clamp(1, 4) * MATRIX_ROWS
-    } else {
-        MATRIX_ROWS
-    };
+    let batch_rows = (HT_GPU_BATCH_VALUES / cols / (2 * MATRIX_ROWS)).clamp(1, max_pairs)
+        * MATRIX_ROWS;
     let buffered = half_rows
         .checked_mul(cols)
         .and_then(|n| n.checked_mul(info.dtype.byte_width() as usize))
@@ -916,42 +928,45 @@ fn encode_gate_up(
     // corresponding bands. Retain only one expert's up bytes, not the matrix.
     let mut up_bytes = Vec::with_capacity(if batch_rows < half_rows { buffered } else { 0 });
     let mut hash = Sha256::new();
-    let mut offset = 0;
-    for expert in 0..experts {
-        up_bytes.clear();
-        for band in (0..half_rows).step_by(batch_rows) {
-            let take = batch_rows.min(half_rows - band);
-            let gate_row = expert * expert_rows + band;
-            let up_row = gate_row + half_rows;
-            if stage.is_enabled() {
-                tensor_progress::rows(
-                    stage,
-                    tensor,
-                    "encode",
-                    encode_backend(tensor, options),
-                    gate_row,
-                    take,
-                    false,
-                    true,
-                );
-            }
-            let started = stage.start_work();
+    let mut batches = (0..experts)
+        .flat_map(|expert| {
+            (0..half_rows)
+                .step_by(batch_rows)
+                .map(move |band| (expert * expert_rows + band, band))
+        })
+        .map(|(gate_row, band)| -> Result<GateUpBatch> {
+            let rows = batch_rows.min(half_rows - band);
             let (gate_raw, gate) =
-                read_source_values(snapshot, info, (gate_row * cols) as u64, take * cols)?;
-            let (up_raw, up) =
-                read_source_values(snapshot, info, (up_row * cols) as u64, take * cols)?;
+                read_source_values(snapshot, info, (gate_row * cols) as u64, rows * cols)?;
             hash.update(gate_raw);
-            if take == half_rows {
+            let (up_raw, up) = read_source_values(
+                snapshot, info, ((gate_row + half_rows) * cols) as u64, rows * cols,
+            )?;
+            if rows == half_rows {
                 hash.update(up_raw);
             } else {
                 up_bytes.extend_from_slice(&up_raw);
-                if band + take == half_rows {
+                if band + rows == half_rows {
                     ensure!(up_bytes.len() == buffered, "incomplete expert source coverage");
                     hash.update(&up_bytes);
+                    up_bytes.clear();
                 }
             }
+            Ok(GateUpBatch { gate_row, rows, gate, up })
+        });
+
+    let mut encode = |input: &mut dyn Iterator<Item = Result<GateUpBatch>>| -> Result<()> {
+        let mut offset = 0;
+        loop {
+            // Count only exposed read time, not CPU work hidden by the previous GPU call.
+            let started = stage.start_work();
+            let Some(batch) = input.next() else { break };
+            let GateUpBatch { gate_row, rows: take, gate, up } = batch?;
+            tensor_progress::rows(
+                stage, tensor, "encode", encode_backend(tensor, options), gate_row, take, false, true,
+            );
             let (su, gate_sv) = rotation_slice(tensor, vectors, gate_row, take)?;
-            let (_, up_sv) = rotation_slice(tensor, vectors, up_row, take)?;
+            let (_, up_sv) = rotation_slice(tensor, vectors, gate_row + half_rows, take)?;
             let gate_meta = QuantMeta {
                 su,
                 sv: gate_sv,
@@ -980,25 +995,33 @@ fn encode_gate_up(
             offset = offset
                 .checked_add(batch_bytes)
                 .context("expert payload offset overflow")?;
-            if stage.is_enabled() {
-                tensor_progress::rows(
-                    stage,
-                    tensor,
-                    "encode",
-                    encode_backend(tensor, options),
-                    gate_row,
-                    take,
-                    true,
-                    true,
-                );
-            }
+            tensor_progress::rows(
+                stage, tensor, "encode", encode_backend(tensor, options), gate_row, take, true, true,
+            );
             stage.advance_work(class, (2 * take * cols) as u64, started);
         }
+        ensure!(offset == writer.layout.entries[index].size, "incomplete paired HT payload");
+        Ok(())
+    };
+    if max_pairs == 1 {
+        encode(&mut batches)?;
+    } else {
+        // TensorSource need not be Sync. Read and hash on the caller; only
+        // the worker owns the encoder and writer. A rendezvous permits one
+        // batch in preparation and one in flight, with no queued backlog.
+        std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::sync_channel(0);
+            let worker = scope.spawn(move || encode(&mut receive.into_iter()));
+            for batch in batches {
+                let failed = batch.is_err();
+                if send.send(batch).is_err() || failed {
+                    break;
+                }
+            }
+            drop(send);
+            worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })?;
     }
-    ensure!(
-        offset == writer.layout.entries[index].size,
-        "incomplete paired HT payload"
-    );
     Ok(format!("{:x}", hash.finalize()))
 }
 
