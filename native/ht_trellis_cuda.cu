@@ -567,8 +567,13 @@ template<int Bits> struct BlockState {
     uint16_t ordered_groups[groups];
     unsigned touched[(groups + 31) / 32];
     unsigned warp_sums[kThreads / 32];
-    WarpSelect select;
-    unsigned histogram[256];
+    // These phases never overlap. Read survivors into registers before
+    // replay reuses the same memory for exact selection.
+    union {
+        WarpSelect select;
+        unsigned histogram[256];
+        Path survivors[kMaxBeam];
+    };
     uint16_t exact_rank[kMaxBeam];
     unsigned cost_or;
     unsigned cost_and;
@@ -998,16 +1003,18 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
             const unsigned target = (prior & 0xffffU) + __popc(lower & earlier_lanes)
                 + min(earlier_equal, quota);
             const int position = segment_begin + index * warpSize + lane;
-            Path candidate;
-            if (Bits == 5 && !record) {
-                // Dense HT5 positions are histories. No parent is needed to
-                // choose the boundary, so use the cached cost directly.
-                candidate = {0, uint16_t(position), __uint_as_float(load(index))};
+            if constexpr (Bits == 5) {
+                // Position is history. Pass zero needs no parent plane, and
+                // pass one must retain the old active set until tie replay.
+                const Path path = {record ? candidates[position].parent : uint16_t(0),
+                                   uint16_t(position), __uint_as_float(load(index))};
+                if (record) shared.survivors[target] = path;
+                else shared.active[target] = path;
             } else {
-                candidate = candidates[position];
+                const Path candidate = candidates[position];
+                shared.active[target] = candidate;
+                if (record) trace[target] = {candidate.parent, uint16_t(candidate.state & (symbols - 1))};
             }
-            shared.active[target] = candidate;
-            if (record) trace[target] = {candidate.parent, uint16_t(candidate.state & (symbols - 1))};
         }
         prior += __popc(lower) | (__popc(equal) << 16);
     }
@@ -1108,6 +1115,50 @@ __host__ __device__ __forceinline__ float standard_codebook(unsigned state) {
     return __half2float(__float2half_rn(value));
 }
 
+// An active parent index occupies at most eight bits after the initial
+// expansion. Keep the tie flag separate from the cost and selection key.
+constexpr uint16_t kTiedParent = 0x8000;
+
+template<int Bits, bool Standard>
+__device__ __forceinline__ Path best_path(const BlockState<Bits> &shared, const float *cb,
+                                          float value, int group, int symbol, bool open,
+                                          bool initial, bool exact) {
+    constexpr int symbols = 1 << Bits;
+    Path best = {kMissing, uint16_t((group << Bits) | symbol), __int_as_float(0x7f800000)};
+    unsigned best_order = 0xffffffffU;
+    bool tied = false;
+    int high = 0;
+    int parent = open ? (initial ? group : int(shared.head[group])) : int(kMissing);
+    while (parent != kMissing) {
+        const int previous = initial ? parent : int(shared.active[parent].state);
+        const float prior = initial ? 0.f : shared.active[parent].cost;
+        const int state = (previous << Bits) | symbol;
+        const float entry = Standard ? standard_codebook<Bits == 5>(unsigned(state)) : cb[state];
+        const float delta = __fsub_rn(value, entry);
+        const float cost = __fadd_rn(prior, __fmul_rn(delta, delta));
+        const unsigned order = exact ? shared.exact_rank[parent] : unsigned(parent);
+        if (cost < best.cost) {
+            best.cost = cost;
+            best.parent = uint16_t(parent);
+            best_order = order;
+            tied = false;
+        } else if (cost == best.cost) {
+            tied = true;
+            if (order < best_order) {
+                best.parent = uint16_t(parent);
+                best_order = order;
+            }
+        }
+        if (initial) {
+            ++high;
+            parent = high < symbols ? (group | (high << (16 - 2 * Bits))) : int(kMissing);
+        } else {
+            parent = shared.next[parent];
+        }
+    }
+    if (tied && !initial && !exact && finite_cost(best.cost)) best.parent |= kTiedParent;
+    return best;
+}
 // One complete two-pass tile search. Every early return is block-uniform.
 // The workspace slot belongs to the calling block, not to the tile: a
 // persistent block reuses it serially for each tile it owns.
@@ -1202,7 +1253,7 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
             // parent trace. In pass one the fast order is already exact if
             // the preceding step did not prune.
             const bool need_order = pass == 1 && shared.count < previous_available;
-            for (int exact = 0; exact < 2; ++exact) {
+            for (int exact = 0; exact < (Bits == 5 ? 1 : 2); ++exact) {
                 int tied = 0;
                 finite = 0;
                 // Same warp-segment/lane mapping as select_set: round i of
@@ -1210,59 +1261,19 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
                 auto expand = [&](int position) -> Path {
                     const int group = Bits == 5 ? position >> Bits : shared.ordered_groups[position >> Bits];
                     const int symbol = position & (symbols - 1);
-                    const int history = (group << Bits) | symbol;
-                    Path best = {kMissing, uint16_t(history), __int_as_float(0x7f800000)};
-                    unsigned best_order = 0xffffffffU;
-                    bool best_tied = false;
-                    // The first closing symbol can leave some high bits free
-                    // (HT3 and HT5); subsequent symbols are fully fixed.
-                    // Initial: all histories of the group are parents with zero
-                    // cost; the parent index is the history itself. Later:
-                    // walk only this group's actual parents.
                     const bool open = (symbol & closure_mask) == closure_value;
-                    int high = 0;
-                    int parent = open ? (initial ? group : int(shared.head[group])) : int(kMissing);
-                    while (parent != kMissing) {
-                        {
-                            const int previous = initial ? parent : int(shared.active[parent].state);
-                            const float prior = initial ? 0.f : shared.active[parent].cost;
-                            const int state = (previous << Bits) | symbol;
-                            const float entry = Standard ? standard_codebook<Bits == 5>(unsigned(state)) : cb[state];
-                            const float delta = __fsub_rn(value, entry);
-                            const float squared = __fmul_rn(delta, delta);
-                            const float cost = __fadd_rn(prior, squared);
-                            // The CPU visits parents in active order with a
-                            // strict update: minimum cost, then lowest order.
-                            const unsigned order = exact ? shared.exact_rank[parent] : unsigned(parent);
-                            if (cost < best.cost) {
-                                best.cost = cost;
-                                best.parent = uint16_t(parent);
-                                best_order = order;
-                                best_tied = false;
-                            } else if (cost == best.cost) {
-                                best_tied = true;
-                                if (order < best_order) {
-                                    best.parent = uint16_t(parent);
-                                    best_order = order;
-                                }
-                            }
-                        }
-                        if (initial) {
-                            ++high;
-                            parent = high < symbols ? (group | (high << (16 - 2 * Bits))) : int(kMissing);
-                        } else {
-                            parent = shared.next[parent];
-                        }
-                    }
-                    // Replay compares only (cost, state), not parent. HT5
-                    // can replace parents now, preserving the last step's
-                    // keys in the same plane until replay has finished.
+                    Path best = best_path<Bits, Standard>(shared, cb, value, group, symbol,
+                                                          open, initial, exact != 0);
                     if constexpr (Bits == 5) {
+                        // The prior costs remain intact until the surviving
+                        // ties have been resolved. No pass-zero parent writes.
                         if (pass == 1) current[position].parent = best.parent;
+                    } else {
+                        tied |= (best.parent & kTiedParent) && finite_cost(best.cost);
+                        best.parent &= ~kTiedParent;
+                        current[position] = best;
                     }
-                    else current[position] = best;
                     finite += finite_cost(best.cost);
-                    tied |= best_tied && finite_cost(best.cost);
                     return best;
                 };
                 #pragma unroll
@@ -1273,21 +1284,11 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
                 for (int position = segment_begin + lane + kCachedKeys * warpSize; position < segment_end;
                      position += warpSize)
                     expand(position);
-                if (exact || !need_order || !__syncthreads_or(tied)) break;
+                if (Bits == 5 || exact || !need_order || !__syncthreads_or(tied)) break;
                 exact_ranks<Bits>(workspace, previous, previous_size, workspace.expanded,
                                   previous_available, shared.count, shared);
             }
-            if constexpr (Bits == 5) {
-                // Save only the final first-pass keys for boundary replay.
-                if (pass == 1 || t == kLength - 1) {
-                #pragma unroll
-                for (int round = 0; round < kCachedKeys; ++round) {
-                    const int position = segment_begin + lane + round * warpSize;
-                    if (pass == 0) current[position] = {0, uint16_t(position), 0.f};
-                    current[position].cost = __uint_as_float(keys[round]);
-                }
-                }
-            }
+
 #if __CUDA_ARCH__ >= 800
             finite = __reduce_add_sync(0xffffffffU, finite);
 #else
@@ -1298,17 +1299,13 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
             __syncthreads();
             unsigned available_total = 0;
             for (int other = 0; other < warps; ++other) available_total += shared.warp_sums[other];
-            // No compaction: selection reads the expanded array directly and
-            // skips unreached histories, which keeps ascending history order.
-            // Clear each touched group once before overwriting active; several
-            // parents can share one head.
-            if constexpr (Bits == 5) {
-                if (thread < groups) shared.head[thread] = kMissing;
-            } else if (!initial) {
-                for (unsigned slot = thread; slot < group_count; slot += kThreads)
-                    shared.head[shared.ordered_groups[slot]] = kMissing;
+            // HT5 retains the parent lists until survivor tie resolution.
+            if constexpr (Bits != 5) {
+                if (!initial)
+                    for (unsigned slot = thread; slot < group_count; slot += kThreads)
+                        shared.head[shared.ordered_groups[slot]] = kMissing;
+                __syncthreads();
             }
-            __syncthreads();
             const int available = int(available_total);
             if (available == 0) {
                 if (thread == 0) storage->status[tile] = {1, pass, t};
@@ -1316,11 +1313,44 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
             }
             const int count = width < available ? width : available;
             Trace *trace = workspace.trace + t * width;
-            if (Bits == 5 && pass == 0) {
+            if constexpr (Bits == 5) {
                 select_set<Bits, kCachedKeys>(current, expanded_count, count, shared, trace,
-                                              false, keys, count == available);
+                                              pass == 1, keys, count == available);
+                if (pass == 1) {
+                    Path survivor{};
+                    if (thread < count) survivor = shared.survivors[thread];
+                    const bool tied = need_order && (survivor.parent & kTiedParent);
+                    // All lanes have copied survivors before replay reuses
+                    // the union. Discarded ties never trigger nth_element.
+                    if (__syncthreads_or(tied)) {
+                        exact_ranks<Bits>(workspace, previous, previous_size, workspace.expanded,
+                                          previous_available, shared.count, shared);
+                        if (tied) {
+                            const int history = survivor.state;
+                            survivor = best_path<Bits, Standard>(shared, cb, value, history >> Bits,
+                                history & (symbols - 1), true, false, true);
+                        }
+                        __syncthreads(); // done reading old active and head
+                    }
+                    if (thread < count) {
+                        survivor.parent &= ~kTiedParent;
+                        shared.active[thread] = survivor;
+                        trace[thread] = {survivor.parent, uint16_t(survivor.state & (symbols - 1))};
+                    }
+                }
+                // Only the final boundary can require pass-zero replay.
+                // Thereafter the state stays equal to its dense position.
+                if ((pass == 0 && t == kLength - 1) || (pass == 1 && count < available)) {
+                    #pragma unroll
+                    for (int round = 0; round < kCachedKeys; ++round) {
+                        const int position = segment_begin + lane + round * warpSize;
+                        if (pass == 0) current[position] = {0, uint16_t(position), __uint_as_float(keys[round])};
+                        else current[position].cost = __uint_as_float(keys[round]);
+                    }
+                }
+                if (thread < groups) shared.head[thread] = kMissing;
             } else if (count < available) {
-                // All HT5 steps fit, as do steady-state HT2–4 beams <=128.
+                // Steady-state HT2–4 beams <=128 fit in the register cache.
                 if (expanded_count <= kCachedKeys * kThreads)
                     select_set<Bits, kCachedKeys>(current, expanded_count, count, shared, trace, pass == 1, keys);
                 else
