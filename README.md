@@ -1,5 +1,9 @@
 # HF / HGN / GGUF → native v2, HT43, HT4, HT5, or experimental HT32 HGN
 
+## AI Disclosure
+
+All changes on the `ht5-quant` branch were made with AI.
+
 A standalone Rust CLI with a vendored C++ trellis encoder. The default output
 profile is **v2**. `--profile ht43` uses even-layer HT4 / odd-layer HT3 experts;
 `--profile ht4` uses HT4 for every routed trunk expert. `--profile ht5` is for
@@ -230,6 +234,7 @@ target/release/bf16-to-hgn verify --source "$BF16" --output "$OUT" \
 lookup table, vision weights and tokenizer. Select `model.hgn` explicitly
 in Halogen 0.24.0 or later. The encoding policy uses signed row RMS and fixed
 NF4 where applicable; it does not reproduce the publisher's calibration.
+See [HT5.md](HT5.md) for the wire format, encoding recipe, and validation vectors.
 
 Conversion and verification draw a compact indicatif block on terminal
 stderr, ordered from overall to local work and laid out again for the
