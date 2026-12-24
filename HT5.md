@@ -232,7 +232,7 @@ BIN=./target/release/bf16-to-hgn
 
 `Prepare rotations` reads the HT5 inputs on CPU to compute row RMS before HT5 encoding. FP8G does a global CPU max scan and then an encode pass. BF16 copies, hashing, and most I/O also use CPU/storage. CUDA preflight can allocate scratch before HT5 starts; adding `--features cuda` without `--ht-backend cuda` does not even send the HT5 work to the device. Check the per-stage backend label and sample GPU utilization during an `HT5` encode stage, not just reported VRAM. The CUDA working-storage slab is 128 MiB plus I/O buffers, not a resident 35B model, so low VRAM occupancy can be normal even during encoding.
 
-The [CUDA implementation](native/ht_trellis_cuda.cu) uses a persistent tile grid, radix selection with exact tie replay, and ordered F64 GPU rotations. HT5 computes `pk16` entries on device only for an exact table match; custom codebooks use the uploaded table. A launch is capped at 16,384 tiles.
+The [CUDA implementation](native/ht_trellis_cuda.cu) uses a persistent tile grid, radix selection with exact tie replay, and ordered F64 GPU rotations. HT5 computes `pk16` entries on device only for an exact table match; custom codebooks use the uploaded table. Conversion packs each HT5 tile on device and downloads 160 bytes rather than 256 unpacked symbols. A launch is capped at 16,384 tiles.
 
 CUDA HT5 batches up to four gate/up pairs per call, so a `[1024,2048]` expert takes one call instead of four. Down and dense matrices can also batch multiple 128-row bands within one expert, under the host value cap. Reducing the beam to 64 is a quality/speed experiment, not a byte-compatible optimization. Do not infer L4 throughput from CPU or HIP parity.
 

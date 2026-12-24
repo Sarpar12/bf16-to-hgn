@@ -574,6 +574,7 @@ template<int Bits> struct BlockState {
         WarpSelect select;
         unsigned histogram[2][256];
         Path survivors[kMaxBeam];
+        uint8_t symbols[kLength];
     };
     uint16_t exact_rank[kMaxBeam];
     unsigned tile;
@@ -1122,6 +1123,16 @@ __host__ __device__ __forceinline__ float standard_codebook(unsigned state) {
     return __half2float(__float2half_rn(value));
 }
 
+// One thread per little-endian output word. A 32-bit window spans seven
+// or eight 5-bit symbols and never crosses the 256-symbol tile boundary.
+__host__ __device__ __forceinline__ uint32_t pack_ht5_word(const uint8_t *symbols, int word) {
+    const int first = word * 32 / 5;
+    const int skip = word * 32 % 5;
+    const int count = (skip + 32 + 4) / 5;
+    uint64_t bits = 0;
+    for (int i = 0; i < count; ++i) bits = (bits << 5) | symbols[first + i];
+    return uint32_t(bits >> (count * 5 - skip - 32));
+}
 // An active parent index occupies at most eight bits after the initial
 // expansion. Keep the tie flag separate from the cost and selection key.
 constexpr uint16_t kTiedParent = 0x8000;
@@ -1171,7 +1182,7 @@ __device__ __forceinline__ Path best_path(const BlockState<Bits> &shared, const 
 // persistent block reuses it serially for each tile it owns.
 template<int Bits, bool Standard>
 __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int width, int tile, int slot,
-                            BlockState<Bits> &shared) {
+                            BlockState<Bits> &shared, bool packed) {
     constexpr int symbols = 1 << Bits;
     constexpr int histories = kStates >> Bits;
     constexpr int groups = histories >> Bits;
@@ -1414,12 +1425,17 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
             } else {
                 for (int t = kLength - 1; t >= 0; --t) {
                     const Trace back = workspace.trace[t * width + end];
-                    storage->codes[tile * kLength + t] = uint8_t(back.symbol);
+                    if (Bits == 5 && packed) shared.symbols[t] = uint8_t(back.symbol);
+                    else storage->codes[tile * kLength + t] = uint8_t(back.symbol);
                     end = back.parent;
                 }
             }
         }
         __syncthreads();
+    }
+    if (Bits == 5 && packed && threadIdx.x < 40) {
+        const uint32_t word = pack_ht5_word(shared.symbols, int(threadIdx.x));
+        memcpy(storage->codes + tile * 160 + 4 * threadIdx.x, &word, sizeof(word));
     }
 }
 
@@ -1428,11 +1444,11 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
 // The first wave needs no atomics. Tile indices still determine all outputs.
 template<int Bits, bool Standard>
 __global__ __launch_bounds__(kThreads, 4) void encode_tiles(
-    DeviceStorage *storage, const float *tiles, int width, int count) {
+    DeviceStorage *storage, const float *tiles, int width, int count, bool packed) {
     __shared__ BlockState<Bits> shared;
     int tile = int(blockIdx.x);
     while (tile < count) {
-        encode_tile<Bits, Standard>(storage, tiles, width, tile, int(blockIdx.x), shared);
+        encode_tile<Bits, Standard>(storage, tiles, width, tile, int(blockIdx.x), shared, packed);
         if constexpr (Bits == 5) {
             if (count <= int(gridDim.x)) return;
             if (threadIdx.x == 0) shared.tile = gridDim.x + atomicAdd(&storage->next_tile, 1U);
@@ -1740,7 +1756,10 @@ int encode(Context &state, const float *tiles, const float *codebook,
         const unsigned grid = unsigned(size_t(batch) < grid_limit ? size_t(batch) : grid_limit);
         const size_t elements = size_t(batch) * kLength;
         const float *batch_tiles = device_tiles ? tiles + base * kLength : state.storage->tiles;
-        void *arguments[] = {&state.storage, &batch_tiles, &beam, &batch};
+        // Rotated HT5 calls return the wire payload. The raw tile API
+        // continues to return one symbol per byte for differential tests.
+        bool packed = device_tiles && bits == 5;
+        void *arguments[] = {&state.storage, &batch_tiles, &beam, &batch, &packed};
         cudaError_t error = cudaSuccess;
         if (bits == 5 && grid < unsigned(batch)) {
             error = cudaMemsetAsync(&state.storage->next_tile, 0, sizeof(unsigned), state.stream);
@@ -1759,9 +1778,10 @@ int encode(Context &state, const float *tiles, const float *codebook,
         error = cudaMemcpyAsync(status.data(), state.storage->status, size_t(batch) * sizeof(TileStatus),
                                cudaMemcpyDeviceToHost, state.stream);
         if (error != cudaSuccess) return cuda_failure(error, "download CUDA tile status");
-        error = cudaMemcpyAsync(codes + base * kLength, state.storage->codes, elements,
+        const size_t tile_bytes = packed ? 160 : kLength;
+        error = cudaMemcpyAsync(codes + base * tile_bytes, state.storage->codes, size_t(batch) * tile_bytes,
                                cudaMemcpyDeviceToHost, state.stream);
-        if (error != cudaSuccess) return cuda_failure(error, "download CUDA symbols");
+        if (error != cudaSuccess) return cuda_failure(error, "download CUDA HT output");
         error = cudaStreamSynchronize(state.stream);
         if (error != cudaSuccess) return cuda_failure(error, "complete CUDA beam-search batch");
         for (int tile = 0; tile < batch; ++tile) {
@@ -2150,7 +2170,7 @@ extern "C" int ht_encode_bits_cuda(const float *tiles, const float *codebook,
 
 // parts == 1: one or more complete 128-row bands (row_tiles 8).
 // parts == 2: matching gate and up bands sharing su (row_tiles 16, up at 8).
-// symbols receives parts*bands*128*cols trellis symbols in tile order.
+// HT5 returns 160 packed bytes per tile; other widths return 256 symbols.
 // Returns -6 when the rotation is invalid; callers rerun the CPU reference.
 extern "C" int hgn_cuda_encode_ht(const float *const *sources, const float *su,
                                   const float *const *svs, int parts, const float *codebook,

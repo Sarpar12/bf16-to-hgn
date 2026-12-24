@@ -1272,10 +1272,11 @@ fn encode_ht_gpu_rotated(
     native_ht_tile_count(count)?;
     let sources: Vec<*const f32> = parts.iter().map(|(values, _)| values.as_ptr()).collect();
     let scales: Vec<*const f32> = parts.iter().map(|(_, sv)| sv.as_ptr()).collect();
-    let mut symbols = vec![0u8; count];
+    let packed = meta.ht_backend == HtBackend::Cuda && bits == 5;
+    let mut output = vec![0u8; if packed { count / 8 * bits } else { count }];
     // SAFETY: each part holds rows*cols finite values and rows scales, su holds
-    // cols signs (validated by the caller); symbols holds every tile's 256
-    // symbols. The native backend synchronizes before return and keeps no pointers.
+    // cols signs (validated by the caller). Rotated CUDA HT5 writes 160 bytes
+    // per tile; all other calls write 256. No pointers survive the return.
     let result = unsafe {
         native(
             sources.as_ptr(),
@@ -1283,7 +1284,7 @@ fn encode_ht_gpu_rotated(
             scales.as_ptr(),
             c_int::try_from(parts.len())?,
             codebook.as_ptr(),
-            symbols.as_mut_ptr(),
+            output.as_mut_ptr(),
             c_int::try_from(rows / 128)?,
             c_int::try_from(cols)?,
             meta.ht_beam as c_int,
@@ -1299,7 +1300,7 @@ fn encode_ht_gpu_rotated(
         meta.ht_backend.label(),
         last_error()
     );
-    Ok(Some(pack_ht_symbols(&symbols, bits)))
+    Ok(Some(if packed { output } else { pack_ht_symbols(&output, bits) }))
 }
 
 const GPU_HT_ROTATION_REJECTED: c_int = -6;
