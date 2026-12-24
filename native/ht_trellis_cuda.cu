@@ -2136,7 +2136,7 @@ extern "C" int ht_encode_bits_cuda(const float *tiles, const float *codebook,
 }
 
 // parts == 1: one or more complete 128-row bands (row_tiles 8).
-// parts == 2: one gate band and one up band sharing su (row_tiles 16, up at 8).
+// parts == 2: matching gate and up bands sharing su (row_tiles 16, up at 8).
 // symbols receives parts*bands*128*cols trellis symbols in tile order.
 // Returns -6 when the rotation is invalid; callers rerun the CPU reference.
 extern "C" int hgn_cuda_encode_ht(const float *const *sources, const float *su,
@@ -2146,8 +2146,8 @@ extern "C" int hgn_cuda_encode_ht(const float *const *sources, const float *su,
     if (!is_ht_width(bits)) return fail(-1, "CUDA HT bits must be 2..5");
     if (beam < 1 || beam > kMaxBeam)
         return fail(-1, "CUDA HT beam must be 1..256; exact beam 0 and larger beams are CPU-only");
-    if ((parts != 1 && parts != 2) || bands <= 0 || (parts == 2 && bands != 1) || cols <= 0 || cols % 128 != 0)
-        return fail(-1, "CUDA HT encode requires complete bands (one band per part when paired)");
+    if ((parts != 1 && parts != 2) || bands <= 0 || cols <= 0 || cols % 128 != 0)
+        return fail(-1, "CUDA HT encode requires complete bands");
     if (!sources || !su || !svs || !codebook || !symbols)
         return fail(-1, "CUDA HT encode requires nonnull buffers");
     if (size_t(bands) * size_t(parts) > size_t(std::numeric_limits<int>::max()) / 128 / size_t(cols))

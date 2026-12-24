@@ -901,18 +901,26 @@ fn encode_gate_up(
         "gate/up requires complete paired bands"
     );
     let pair_bytes = codec::payload_layout(tensor.encoding, 256, cols)?.len;
+    // Four gate/up pairs cover one Qwen4 HT5 expert. Keep both planes
+    // within the host value budget and never span an expert boundary.
+    let batch_rows = if tensor.encoding == Encoding::Ht5Pk16 && options.ht_backend == codec::HtBackend::Cuda {
+        (HT_GPU_BATCH_VALUES / cols / (2 * MATRIX_ROWS)).clamp(1, 4) * MATRIX_ROWS
+    } else {
+        MATRIX_ROWS
+    };
     let buffered = half_rows
         .checked_mul(cols)
         .and_then(|n| n.checked_mul(info.dtype.byte_width() as usize))
         .context("expert source buffer size overflow")?;
     // Hash in canonical gate-then-up order, although the encoded payload pairs
     // corresponding bands. Retain only one expert's up bytes, not the matrix.
-    let mut up_bytes = Vec::with_capacity(buffered);
+    let mut up_bytes = Vec::with_capacity(if batch_rows < half_rows { buffered } else { 0 });
     let mut hash = Sha256::new();
     let mut offset = 0;
     for expert in 0..experts {
         up_bytes.clear();
-        for band in (0..half_rows).step_by(MATRIX_ROWS) {
+        for band in (0..half_rows).step_by(batch_rows) {
+            let take = batch_rows.min(half_rows - band);
             let gate_row = expert * expert_rows + band;
             let up_row = gate_row + half_rows;
             if stage.is_enabled() {
@@ -922,20 +930,28 @@ fn encode_gate_up(
                     "encode",
                     encode_backend(tensor, options),
                     gate_row,
-                    MATRIX_ROWS,
+                    take,
                     false,
                     true,
                 );
             }
             let started = stage.start_work();
             let (gate_raw, gate) =
-                read_source_values(snapshot, info, (gate_row * cols) as u64, MATRIX_ROWS * cols)?;
+                read_source_values(snapshot, info, (gate_row * cols) as u64, take * cols)?;
             let (up_raw, up) =
-                read_source_values(snapshot, info, (up_row * cols) as u64, MATRIX_ROWS * cols)?;
+                read_source_values(snapshot, info, (up_row * cols) as u64, take * cols)?;
             hash.update(gate_raw);
-            up_bytes.extend_from_slice(&up_raw);
-            let (su, gate_sv) = rotation_slice(tensor, vectors, gate_row, MATRIX_ROWS)?;
-            let (_, up_sv) = rotation_slice(tensor, vectors, up_row, MATRIX_ROWS)?;
+            if take == half_rows {
+                hash.update(up_raw);
+            } else {
+                up_bytes.extend_from_slice(&up_raw);
+                if band + take == half_rows {
+                    ensure!(up_bytes.len() == buffered, "incomplete expert source coverage");
+                    hash.update(&up_bytes);
+                }
+            }
+            let (su, gate_sv) = rotation_slice(tensor, vectors, gate_row, take)?;
+            let (_, up_sv) = rotation_slice(tensor, vectors, up_row, take)?;
             let gate_meta = QuantMeta {
                 su,
                 sv: gate_sv,
@@ -958,23 +974,12 @@ fn encode_gate_up(
                 &gate_meta,
                 &up_meta,
             )?;
-            ensure!(
-                bytes.len() as u64 == pair_bytes,
-                "paired HT encoder size mismatch"
-            );
+            let batch_bytes = pair_bytes * (take / MATRIX_ROWS) as u64;
+            ensure!(bytes.len() as u64 == batch_bytes, "paired HT encoder size mismatch");
             writer.write_at(index, offset, &bytes)?;
             offset = offset
-                .checked_add(pair_bytes)
+                .checked_add(batch_bytes)
                 .context("expert payload offset overflow")?;
-            if band + MATRIX_ROWS == half_rows {
-                ensure!(
-                    up_bytes.len() == buffered,
-                    "incomplete expert source coverage"
-                );
-                // Charge the canonical up-plane hash to this expert's final
-                // encode chunk, never to an unrelated later work class.
-                hash.update(&up_bytes);
-            }
             if stage.is_enabled() {
                 tensor_progress::rows(
                     stage,
@@ -982,12 +987,12 @@ fn encode_gate_up(
                     "encode",
                     encode_backend(tensor, options),
                     gate_row,
-                    MATRIX_ROWS,
+                    take,
                     true,
                     true,
                 );
             }
-            stage.advance_work(class, (2 * MATRIX_ROWS * cols) as u64, started);
+            stage.advance_work(class, (2 * take * cols) as u64, started);
         }
     }
     ensure!(

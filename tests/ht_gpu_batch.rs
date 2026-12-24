@@ -1,6 +1,8 @@
-use bf16_to_hgn::codec::{encode_rows, generate_signs, ht_row_scales, Encoding, QuantMeta};
+use bf16_to_hgn::codec::{
+    encode_ht_gate_up_bands, encode_rows, generate_signs, ht_row_scales, Encoding, HtBackend, QuantMeta,
+};
 #[cfg(any(feature = "cuda", feature = "hip"))]
-use bf16_to_hgn::codec::{decode_ht_gate_up_band, encode_ht_gate_up_bands, HtBackend};
+use bf16_to_hgn::codec::decode_ht_gate_up_band;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use bf16_to_hgn::verify_gpu::{decode_ht, DecodeBackend};
 
@@ -91,6 +93,44 @@ fn multiple_bands_match_concatenated_cpu_bands(backend: HtBackend) {
             );
         }
     }
+}
+
+fn ht5_four_pairs_match_single_pairs(backend: HtBackend) {
+    let (rows, cols) = (512, 128);
+    let gate = values(rows, cols, 17);
+    let up = values(rows, cols, 23);
+    let su = generate_signs(11, "su", cols);
+    let gate_sv = ht_row_scales(&gate, rows, cols, &generate_signs(11, "gate", rows)).unwrap();
+    let up_sv = ht_row_scales(&up, rows, cols, &generate_signs(11, "up", rows)).unwrap();
+    let meta = QuantMeta { su: &su, sv: &gate_sv, ht_beam: 7, ..QuantMeta::default() };
+    let encoding = Encoding::Ht5Pk16;
+    let mut expected = Vec::new();
+    for start in (0..rows).step_by(128) {
+        let end = start + 128;
+        expected.extend(encode_ht_gate_up_bands(
+            encoding, &gate[start * cols..end * cols], &up[start * cols..end * cols], cols,
+            &QuantMeta { sv: &gate_sv[start..end], ..meta },
+            &QuantMeta { sv: &up_sv[start..end], ..meta },
+        ).unwrap());
+    }
+    let actual = encode_ht_gate_up_bands(
+        encoding, &gate, &up, cols,
+        &QuantMeta { ht_backend: backend, ..meta },
+        &QuantMeta { ht_backend: backend, sv: &up_sv, ..meta },
+    ).unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn ht5_four_cpu_pairs_match_concatenation() {
+    ht5_four_pairs_match_single_pairs(HtBackend::Cpu);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a visible CUDA device"]
+fn cuda_ht5_four_pairs_match_cpu_concatenation() {
+    ht5_four_pairs_match_single_pairs(HtBackend::Cuda);
 }
 
 #[cfg(feature = "cuda")]

@@ -1340,8 +1340,8 @@ fn ht_band_value_count(rows: usize, cols: usize, paired: bool) -> Result<usize> 
     // Tiles are independent and stored band-major, so several complete
     // bands in one call equal the concatenation of single-band calls.
     ensure!(
-        rows > 0 && rows % 128 == 0 && cols > 0 && cols % 128 == 0 && (!paired || rows == 128),
-        "HT encoding requires complete 128-row bands (one band when paired) and columns divisible by 128"
+        rows > 0 && rows % 128 == 0 && cols > 0 && cols % 128 == 0,
+        "HT encoding requires complete 128-row bands and columns divisible by 128"
     );
     let count = rows
         .checked_mul(cols)
@@ -1583,11 +1583,9 @@ pub fn encode_i64(values: &[i64]) -> Vec<u8> {
     bytes
 }
 
-/// HT expert gate/up requires paired bands: gate rows [128p,128p+128),
-/// up rows [640+128p,768+128p). Append the five returned pairs for one expert,
-/// then concatenate experts. Within each column tile, 8 gate tiles precede
-/// 8 up tiles; neither concatenating complete projections nor row interleaving
-/// is the on-disk layout. Down experts use ordinary encode_rows bands.
+/// Encode corresponding 128-row gate/up bands of one expert. CPU and CUDA
+/// HT5 accept multiple pairs with one shared input rotation. Pairs are
+/// band-major; each column strip contains eight gate tiles then eight up tiles.
 pub fn encode_ht_gate_up_bands(
     encoding: Encoding,
     gate: &[f32],
@@ -1597,11 +1595,16 @@ pub fn encode_ht_gate_up_bands(
     up_meta: &QuantMeta<'_>,
 ) -> Result<Vec<u8>> {
     let bits = encoding.ht_bits().context("gate/up bands require HT")?;
-    let paired_count = ht_band_value_count(128, cols, true)?;
-    element_count(gate, 128, cols)?;
-    element_count(up, 128, cols)?;
-    validate_rotation(128, cols, gate_meta, false)?;
-    validate_rotation(128, cols, up_meta, false)?;
+    let rows = if encoding == Encoding::Ht5Pk16 && gate_meta.ht_backend != HtBackend::Hip {
+        gate_meta.sv.len()
+    } else {
+        128
+    };
+    let paired_count = ht_band_value_count(rows, cols, true)?;
+    element_count(gate, rows, cols)?;
+    element_count(up, rows, cols)?;
+    validate_rotation(rows, cols, gate_meta, false)?;
+    validate_rotation(rows, cols, up_meta, false)?;
     ensure!(
         gate_meta.su == up_meta.su,
         "gate and up must share the same input signs"
@@ -1618,7 +1621,7 @@ pub fn encode_ht_gate_up_bands(
         if let Some(codes) = encode_ht_gpu_rotated(
             &[(gate, gate_meta.sv), (up, up_meta.sv)],
             gate_meta.su,
-            128,
+            rows,
             cols,
             gate_meta,
             bits,
@@ -1630,7 +1633,7 @@ pub fn encode_ht_gate_up_bands(
     let mut tiles = vec![0.0; paired_count];
     rotate_into(
         gate,
-        128,
+        rows,
         cols,
         gate_meta,
         RotationOrder::Tiles {
@@ -1641,7 +1644,7 @@ pub fn encode_ht_gate_up_bands(
     )?;
     rotate_into(
         up,
-        128,
+        rows,
         cols,
         up_meta,
         RotationOrder::Tiles {
