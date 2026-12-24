@@ -86,6 +86,7 @@ static_assert(sizeof(ProbeStorage) < 4u * 1024u * 1024u);
 #ifndef HGN_SELECTION_HOST_ONLY
 __global__ __launch_bounds__(kThreads) void run_helpers(ProbeStorage *storage) {
     __shared__ unsigned sums[kThreads / 32];
+    __shared__ WarpSelect scratch;
     const int slot = int(blockIdx.x);
     const Invocation invocation = storage->invocation[slot];
     Path *values = storage->values + slot * kStride + kGuard;
@@ -95,7 +96,7 @@ __global__ __launch_bounds__(kThreads) void run_helpers(ProbeStorage *storage) {
     } else {
         select_prefix(values, invocation.nth, invocation.size,
                       storage->wrong_left + slot * kCapacity,
-                      storage->wrong_right + slot * kCapacity, sums);
+                      storage->wrong_right + slot * kCapacity, sums, scratch);
     }
 }
 

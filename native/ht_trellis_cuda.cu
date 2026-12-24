@@ -570,17 +570,21 @@ template<int Bits> struct BlockState {
     WarpSelect select;
     unsigned histogram[256];
     uint16_t exact_rank[kMaxBeam];
-    unsigned long long key_or;
-    unsigned long long key_and;
+    unsigned cost_or;
+    unsigned cost_and;
     int digit;
     int rank;
     int stop;
     int end;
     int count;
     int boundary;
+    // HT5 has exactly one warp of symbols per group. Its complete, dense
+    // history plane fits on chip; narrower codecs use the workspace instead.
+    Path dense[Bits == 5 ? histories : 1];
 };
 static_assert(sizeof(BlockState<3>) <= 14u * 1024u);
 static_assert(sizeof(BlockState<4>) <= 10u * 1024u);
+static_assert(sizeof(BlockState<5>) <= 24u * 1024u);
 
 __device__ __forceinline__ uint64_t key(const Path &p) {
     // Finite squared-error costs are nonnegative. Masking the sign treats
@@ -863,87 +867,78 @@ __device__ __noinline__ void select_prefix(Path *a, int nth, int size,
     __syncthreads();
 }
 
-// Stable top-k: candidates have unique (cost, history) keys, so the k smallest
-// form a unique set regardless of any permutation. A most-significant-digit
-// radix search finds the k-th key; the set is then compacted in history
-// order. This is NOT libstdc++'s nth_element order: the caller replays that
-// exact permutation whenever an order-dependent equal-cost decision arises.
-// Each warp owns a contiguous segment walked by interleaved lanes (coalesced),
-// and Cached > 0 keeps that many keys per lane in registers.
+// Expansion visits histories in ascending order. Radix-select only the
+// binary32 cost, then take the first remaining quota at the cutoff in that
+// same order. This implements (cost, history) without 64-bit keys or extra
+// radix passes over history bits. Exact nth_element replay still uses key().
 constexpr int kCachedKeys = 8;
+static_assert((kStates >> 5) == kCachedKeys * kThreads);
+
+__device__ __forceinline__ unsigned cost_key(float cost) {
+    return finite_cost(cost) ? __float_as_uint(cost) & 0x7fffffffU : ~0U;
+}
+
 template<int Bits, int Cached>
 __device__ __forceinline__ void select_set(const Path *candidates, int size, int count,
                                            BlockState<Bits> &shared, Trace *trace, bool record,
-                                           const uint64_t (&provided)[kCachedKeys]) {
-    static_assert(Cached == 0 || Cached == kCachedKeys, "cached keys come from expansion");
+                                           const unsigned (&keys)[kCachedKeys]) {
     constexpr int symbols = 1 << Bits;
     constexpr int warps = kThreads / 32;
-    constexpr int Slots = Cached > 0 ? Cached : 1;
     const int thread = int(threadIdx.x);
     const int lane = thread % warpSize;
     const int warp = thread / warpSize;
     const int segment_begin = size * warp / warps;
     const int segment_end = size * (warp + 1) / warps;
-    const int rounds = (segment_end - segment_begin + warpSize - 1) / warpSize;
-    auto load = [&](int index) -> uint64_t {
+    const int rounds = Cached ? Cached : (segment_end - segment_begin + warpSize - 1) / warpSize;
+    auto load = [&](int index) -> unsigned {
+        if constexpr (Cached) return keys[index];
         const int position = segment_begin + index * warpSize + lane;
-        if (position >= segment_end) return ~uint64_t(0);
-        // Expanded arrays keep non-finite (unreached) histories in place.
-        const Path candidate = candidates[position];
-        return finite_cost(candidate.cost) ? key(candidate) : ~uint64_t(0);
+        return position < segment_end ? cost_key(candidates[position].cost) : ~0U;
     };
-    uint64_t keys[Slots];
-    if (Cached > 0) {
-        #pragma unroll
-        for (int index = 0; index < Slots; ++index) keys[index] = provided[index];
-    }
-    // OR and AND over valid keys: their XOR marks every bit that differs
-    // between some pair, and all bits above the highest one are common.
-    uint64_t any_bits = 0;
-    uint64_t all_bits = ~uint64_t(0);
-    const int scans = Cached > 0 ? Slots : rounds;
+
+    unsigned any_bits = 0;
+    unsigned all_bits = ~0U;
     #pragma unroll
-    for (int index = 0; index < scans; ++index) {
-        const uint64_t value = Cached > 0 ? keys[index] : load(index);
-        if (value != ~uint64_t(0)) {
-            any_bits |= value;
-            all_bits &= value;
-        }
+    for (int index = 0; index < rounds; ++index) {
+        const unsigned value = load(index);
+        if (value != ~0U) any_bits |= value;
+        all_bits &= value;
     }
+#if __CUDA_ARCH__ >= 800
+    any_bits = __reduce_or_sync(0xffffffffU, any_bits);
+    all_bits = __reduce_and_sync(0xffffffffU, all_bits);
+#else
     for (int distance = warpSize / 2; distance > 0; distance /= 2) {
         any_bits |= __shfl_xor_sync(0xffffffffU, any_bits, distance);
         all_bits &= __shfl_xor_sync(0xffffffffU, all_bits, distance);
     }
+#endif
     if (thread == 0) {
-        shared.key_or = 0;
-        shared.key_and = ~0ULL;
+        shared.cost_or = 0;
+        shared.cost_and = ~0U;
     }
     __syncthreads();
     if (lane == 0) {
-        atomicOr(&shared.key_or, (unsigned long long)any_bits);
-        atomicAnd(&shared.key_and, (unsigned long long)all_bits);
+        atomicOr(&shared.cost_or, any_bits);
+        atomicAnd(&shared.cost_and, all_bits);
     }
     __syncthreads();
-    // At least two unique valid keys guarantee a differing bit. Keys use 47
-    // bits, so the all-ones invalid marker never matches a selected prefix.
-    int shift = 64 - __clzll((long long)(shared.key_or ^ shared.key_and));
-    uint64_t high = shared.key_or >> shift;
-    int rank = count - 1;
+    // Equal costs need no histogram. The invalid marker has its sign bit
+    // set, so it cannot match even the shortest valid prefix.
+    int shift = 32 - __clz(shared.cost_or ^ shared.cost_and);
+    unsigned high = shared.cost_or >> shift;
+    unsigned rank = unsigned(count - 1);
     while (shift > 0) {
         const int width = shift < 8 ? shift : 8;
         shift -= width;
         const unsigned mask = (1U << width) - 1U;
         shared.histogram[thread] = 0;
         __syncthreads();
-        const int passes = Cached > 0 ? Slots : rounds;
         #pragma unroll
-        for (int index = 0; index < passes; ++index) {
-            const uint64_t value = Cached > 0 ? keys[index] : load(index);
-            const bool valid = value != ~uint64_t(0) && (value >> (shift + width)) == high;
-            const unsigned digit = unsigned(value >> shift) & mask;
-            // Plain shared atomics: replaying same-bin conflicts is far
-            // cheaper than __match_any_sync aggregation (measured 2x per band).
-            if (valid) atomicAdd(&shared.histogram[digit], 1U);
+        for (int index = 0; index < rounds; ++index) {
+            const unsigned value = load(index);
+            if ((value >> (shift + width)) == high)
+                atomicAdd(&shared.histogram[(value >> shift) & mask], 1U);
         }
         __syncthreads();
         if (thread < warpSize) {
@@ -952,16 +947,14 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
             for (int bin = lane * 8; bin < lane * 8 + 8; ++bin) local += shared.histogram[bin];
             const unsigned inclusive = warp_inclusive_sum(local);
             const unsigned exclusive = inclusive - local;
-            if (unsigned(rank) >= exclusive && unsigned(rank) < inclusive) {
+            if (rank >= exclusive && rank < inclusive) {
                 unsigned before_bin = exclusive;
                 for (int bin = lane * 8; bin < lane * 8 + 8; ++bin) {
                     const unsigned here = shared.histogram[bin];
-                    if (unsigned(rank) < before_bin + here) {
+                    if (rank < before_bin + here) {
                         shared.digit = bin;
-                        shared.rank = rank - int(before_bin);
-                        // The rank'th key is this bin's largest: the whole
-                        // bin is selected, so lower digits cannot matter.
-                        shared.stop = unsigned(rank) - before_bin + 1U == here;
+                        shared.rank = int(rank - before_bin);
+                        shared.stop = rank - before_bin + 1U == here;
                         break;
                     }
                     before_bin += here;
@@ -969,40 +962,46 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
             }
         }
         __syncthreads();
-        high = (high << width) | uint64_t(shared.digit);
-        rank = shared.rank;
-        const bool stop = shared.stop;
-        __syncthreads();
-        if (stop) break;
+        high = (high << width) | unsigned(shared.digit);
+        rank = unsigned(shared.rank);
+        // The next histogram-clear barrier precedes any new digit/rank writes.
+        if (shared.stop) break;
     }
-    // Selected: every valid key whose prefix above `shift` is <= high. The
-    // invalid marker's prefix exceeds any 47-bit key prefix.
-    auto chosen = [&](uint64_t value) { return (value >> shift) <= high; };
-    // Stable compaction: warp offsets from per-warp totals, ballot ranks inside.
-    unsigned selected = 0;
-    const int passes = Cached > 0 ? Slots : rounds;
+
+    // Packed counts: strictly lower prefixes in the low half, equal in the
+    // high half. Even HT2 has only 16384 histories, so no carry is possible.
+    const unsigned quota = rank + 1;
+    unsigned counts = 0;
     #pragma unroll
-    for (int index = 0; index < passes; ++index)
-        selected += chosen(Cached > 0 ? keys[index] : load(index));
+    for (int index = 0; index < rounds; ++index) {
+        const unsigned prefix = load(index) >> shift;
+        counts += unsigned(prefix < high) | (unsigned(prefix == high) << 16);
+    }
+#if __CUDA_ARCH__ >= 800
+    counts = __reduce_add_sync(0xffffffffU, counts);
+#else
     for (int distance = warpSize / 2; distance > 0; distance /= 2)
-        selected += __shfl_xor_sync(0xffffffffU, selected, distance);
-    if (lane == 0) shared.warp_sums[warp] = selected;
+        counts += __shfl_xor_sync(0xffffffffU, counts, distance);
+#endif
+    if (lane == 0) shared.warp_sums[warp] = counts;
     __syncthreads();
-    unsigned slot = 0;
-    for (int other = 0; other < warp; ++other) slot += shared.warp_sums[other];
+    unsigned prior = 0;
+    for (int other = 0; other < warp; ++other) prior += shared.warp_sums[other];
     const unsigned earlier_lanes = (1U << lane) - 1U;
     #pragma unroll
-    for (int index = 0; index < passes; ++index) {
-        const uint64_t value = Cached > 0 ? keys[index] : load(index);
-        const bool keep = chosen(value);
-        const unsigned kept = __ballot_sync(0xffffffffU, keep);
-        if (keep) {
+    for (int index = 0; index < rounds; ++index) {
+        const unsigned prefix = load(index) >> shift;
+        const unsigned lower = __ballot_sync(0xffffffffU, prefix < high);
+        const unsigned equal = __ballot_sync(0xffffffffU, prefix == high);
+        const unsigned earlier_equal = (prior >> 16) + __popc(equal & earlier_lanes);
+        if (prefix < high || (prefix == high && earlier_equal < quota)) {
+            const unsigned target = (prior & 0xffffU) + __popc(lower & earlier_lanes)
+                + min(earlier_equal, quota);
             const Path candidate = candidates[segment_begin + index * warpSize + lane];
-            const unsigned target = slot + __popc(kept & earlier_lanes);
             shared.active[target] = candidate;
             if (record) trace[target] = {candidate.parent, uint16_t(candidate.state & (symbols - 1))};
         }
-        slot += __popc(kept);
+        prior += __popc(lower) | (__popc(equal) << 16);
     }
     __syncthreads();
 }
@@ -1084,13 +1083,15 @@ __device__ void exact_ranks(const TileWorkspace &workspace, const Path *saved, i
     __syncthreads();
 }
 
-// The standard HT codebook entry, as ht_codebook_value computes it: byte sum
-// of state*0x83dcd12d, an exact int->f32 conversion (|v| < 2^24), an exact
-// power-of-two scale, then binary16 RNE. Used only after the host has checked
-// that the supplied table equals this function bit for bit.
+// HT5 pk16 uses two independent wrapping 16-bit products. Both codebooks
+// finish with an exact integer conversion and scaling, then binary16 RNE.
+// Dispatch only after checking the entire caller table bit for bit.
+template<bool Pk16>
 __host__ __device__ __forceinline__ float standard_codebook(unsigned state) {
-    const unsigned hash = state * 0x83dcd12dU;
-#ifdef __CUDA_ARCH__
+    const unsigned hash = Pk16
+        ? ((state * 0x8d27U) & 0xffffU) | (state * 0xb27bU << 16)
+        : state * 0x83dcd12dU;
+#if __CUDA_ARCH__ >= 610
     const int sum = int(__dp4a(hash, 0x01010101U, 0U));
 #else
     const int sum = int((hash & 255) + ((hash >> 8) & 255) + ((hash >> 16) & 255) + (hash >> 24));
@@ -1122,8 +1123,8 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
     }
     __syncthreads();
     for (int pass = 0; pass < 2; ++pass) {
-        Path *current = workspace.candidates;
-        Path *previous = workspace.previous;
+        Path *current = Bits == 5 ? shared.dense : workspace.candidates;
+        Path *previous = Bits == 5 ? shared.dense : workspace.previous;
         // Pass one starts from one fixed parent: no selection preceded it.
         int previous_available = 1;
         int previous_size = 1;
@@ -1136,31 +1137,37 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
         __syncthreads();
         for (int t = 0; t < kLength; ++t) {
             const bool initial = pass == 0 && t == 0;
-            for (int word = thread; word < group_words; word += kThreads)
-                shared.touched[word] = initial ? 0xffffffffU : 0;
-            __syncthreads();
+            if constexpr (Bits != 5) {
+                for (int word = thread; word < group_words; word += kThreads)
+                    shared.touched[word] = initial ? 0xffffffffU : 0;
+                __syncthreads();
+            }
             if (!initial && thread < shared.count) {
                 const int state = shared.active[thread].state;
                 const int group = state & (groups - 1);
                 shared.next[thread] = uint16_t(atomicExch(&shared.head[group], unsigned(thread)));
-                atomicOr(&shared.touched[group >> 5], 1U << (group & 31));
+                if constexpr (Bits != 5)
+                    atomicOr(&shared.touched[group >> 5], 1U << (group & 31));
             }
             __syncthreads();
 
-            // Compact touched groups in ascending order before expansion.
-            // Contiguous per-lane spans plus the prefix scan preserve the
-            // CPU's ascending history gather, including sparse groups.
-            const int group_begin = groups * thread / kThreads;
-            const int group_end = groups * (thread + 1) / kThreads;
-            unsigned touched = 0;
-            for (int group = group_begin; group < group_end; ++group)
-                touched += (shared.touched[group >> 5] >> (group & 31)) & 1U;
-            const Prefix group_ranks = prefix_sum(touched, shared.warp_sums);
-            unsigned group_slot = group_ranks.offset;
-            for (int group = group_begin; group < group_end; ++group)
-                if ((shared.touched[group >> 5] >> (group & 31)) & 1U)
-                    shared.ordered_groups[group_slot++] = uint16_t(group);
-            __syncthreads();
+            // HT5 maps each warp directly to a complete group, including
+            // empty groups. No touched bitset, prefix scan or indirect gather.
+            unsigned group_count = groups;
+            if constexpr (Bits != 5) {
+                const int group_begin = groups * thread / kThreads;
+                const int group_end = groups * (thread + 1) / kThreads;
+                unsigned touched = 0;
+                for (int group = group_begin; group < group_end; ++group)
+                    touched += (shared.touched[group >> 5] >> (group & 31)) & 1U;
+                const Prefix group_ranks = prefix_sum(touched, shared.warp_sums);
+                group_count = group_ranks.total;
+                unsigned group_slot = group_ranks.offset;
+                for (int group = group_begin; group < group_end; ++group)
+                    if ((shared.touched[group >> 5] >> (group & 31)) & 1U)
+                        shared.ordered_groups[group_slot++] = uint16_t(group);
+                __syncthreads();
+            }
 
             int closure_mask = 0;
             int closure_value = 0;
@@ -1170,7 +1177,7 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
                 if (closure_mask > symbols - 1) closure_mask = symbols - 1;
                 closure_value = (shared.boundary >> shift) & closure_mask;
             }
-            const int expanded_count = int(group_ranks.total) * symbols;
+            const int expanded_count = int(group_count) * symbols;
             // Each warp owns one contiguous segment; its lanes walk it
             // interleaved. Adjacent lanes then share a group (broadcast
             // parent reads) and touch adjacent codebook/expanded entries,
@@ -1182,17 +1189,18 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
             const int segment_end = expanded_count * (warp + 1) / warps;
             const float value = x[t];
             unsigned finite = 0;
-            uint64_t keys[kCachedKeys];
-            // Fast pass: break equal costs by fast position and only flag
-            // them. Without a minimal-cost tie, the winner is independent of
-            // active order. With one, replay the exact order and redo it.
+            unsigned keys[kCachedKeys];
+            // Pass zero needs only costs and the final boundary, never a
+            // parent trace. In pass one the fast order is already exact if
+            // the preceding step did not prune.
+            const bool need_order = pass == 1 && shared.count < previous_available;
             for (int exact = 0; exact < 2; ++exact) {
                 int tied = 0;
                 finite = 0;
                 // Same warp-segment/lane mapping as select_set: round i of
                 // this lane is select_set's cached key i, kept in registers.
                 auto expand = [&](int position) -> Path {
-                    const int group = shared.ordered_groups[position >> Bits];
+                    const int group = Bits == 5 ? position >> Bits : shared.ordered_groups[position >> Bits];
                     const int symbol = position & (symbols - 1);
                     const int history = (group << Bits) | symbol;
                     Path best = {kMissing, uint16_t(history), __int_as_float(0x7f800000)};
@@ -1211,7 +1219,7 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
                             const int previous = initial ? parent : int(shared.active[parent].state);
                             const float prior = initial ? 0.f : shared.active[parent].cost;
                             const int state = (previous << Bits) | symbol;
-                            const float entry = Standard ? standard_codebook(unsigned(state)) : cb[state];
+                            const float entry = Standard ? standard_codebook<Bits == 5>(unsigned(state)) : cb[state];
                             const float delta = __fsub_rn(value, entry);
                             const float squared = __fmul_rn(delta, delta);
                             const float cost = __fadd_rn(prior, squared);
@@ -1238,30 +1246,41 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
                             parent = shared.next[parent];
                         }
                     }
-                    current[position] = best;
+                    // Replay compares only (cost, state), not parent. HT5
+                    // can replace parents now, preserving the last step's
+                    // keys in the same plane until replay has finished.
+                    if constexpr (Bits == 5) current[position].parent = best.parent;
+                    else current[position] = best;
                     finite += finite_cost(best.cost);
-                    // Initial parents are in exact (identity) order already.
-                    tied |= best_tied && !initial && finite_cost(best.cost);
+                    tied |= best_tied && finite_cost(best.cost);
                     return best;
                 };
                 #pragma unroll
                 for (int round = 0; round < kCachedKeys; ++round) {
                     const int position = segment_begin + lane + round * warpSize;
-                    keys[round] = ~uint64_t(0);
-                    if (position < segment_end) {
-                        const Path best = expand(position);
-                        if (finite_cost(best.cost)) keys[round] = key(best);
-                    }
+                    keys[round] = position < segment_end ? cost_key(expand(position).cost) : ~0U;
                 }
                 for (int position = segment_begin + lane + kCachedKeys * warpSize; position < segment_end;
                      position += warpSize)
                     expand(position);
-                if (exact || !__syncthreads_or(tied)) break;
+                if (exact || !need_order || !__syncthreads_or(tied)) break;
                 exact_ranks<Bits>(workspace, previous, previous_size, workspace.expanded,
                                   previous_available, shared.count, shared);
             }
+            if constexpr (Bits == 5) {
+                #pragma unroll
+                for (int round = 0; round < kCachedKeys; ++round) {
+                    const int position = segment_begin + lane + round * warpSize;
+                    current[position].state = uint16_t(position);
+                    current[position].cost = __uint_as_float(keys[round]);
+                }
+            }
+#if __CUDA_ARCH__ >= 800
+            finite = __reduce_add_sync(0xffffffffU, finite);
+#else
             for (int distance = warpSize / 2; distance > 0; distance /= 2)
                 finite += __shfl_xor_sync(0xffffffffU, finite, distance);
+#endif
             if (lane == 0) shared.warp_sums[warp] = finite;
             __syncthreads();
             unsigned available_total = 0;
@@ -1270,9 +1289,12 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
             // skips unreached histories, which keeps ascending history order.
             // Clear each touched group once before overwriting active; several
             // parents can share one head.
-            if (!initial)
-                for (unsigned slot = thread; slot < group_ranks.total; slot += kThreads)
+            if constexpr (Bits == 5) {
+                if (thread < groups) shared.head[thread] = kMissing;
+            } else if (!initial) {
+                for (unsigned slot = thread; slot < group_count; slot += kThreads)
                     shared.head[shared.ordered_groups[slot]] = kMissing;
+            }
             __syncthreads();
             const int available = int(available_total);
             if (available == 0) {
@@ -1282,7 +1304,7 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
             const int count = width < available ? width : available;
             Trace *trace = workspace.trace + t * width;
             if (count < available) {
-                // Register-cached keys cover every steady-state beam<=128 step.
+                // All HT5 steps fit, as do steady-state HT2–4 beams <=128.
                 if (expanded_count <= kCachedKeys * kThreads)
                     select_set<Bits, kCachedKeys>(current, expanded_count, count, shared, trace, pass == 1, keys);
                 else
@@ -1403,7 +1425,8 @@ struct Context {
     int multiprocessors = 0;
     // Co-resident blocks: [bits - kMinHtBits][computed codebook].
     int resident_ht[kMaxHtBits - kMinHtBits + 1][2] = {};
-    bool standard_codebook_cached = false; // cached_codebook is the standard table.
+    bool standard_codebook_cached = false;
+    bool pk16_codebook_cached = false;
 
     int initialize() {
         if (stream) return 0;
@@ -1432,6 +1455,7 @@ struct Context {
             {reinterpret_cast<const void *>(encode_tiles<2, true>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<3, true>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<4, true>), kThreads},
+            {reinterpret_cast<const void *>(encode_tiles<5, true>), kThreads},
             {reinterpret_cast<const void *>(decode_row_axis<0>), kThreads},
             {reinterpret_cast<const void *>(decode_row_axis<2>), kThreads},
             {reinterpret_cast<const void *>(decode_row_axis<3>), kThreads},
@@ -1609,18 +1633,20 @@ int encode(Context &state, const float *tiles, const float *codebook,
                                                codebook_bytes, cudaMemcpyHostToDevice, state.stream);
         if (error != cudaSuccess) return cuda_failure(error, "upload CUDA codebook");
         state.codebook_valid = true;
-        bool standard = true;
-        for (unsigned entry = 0; entry < unsigned(kStates) && standard; ++entry) {
-            const float expected = standard_codebook(entry);
-            standard = std::memcmp(&expected, &state.cached_codebook[entry], sizeof(float)) == 0;
-        }
-        state.standard_codebook_cached = standard;
+        auto matches = [&](auto generate) {
+            for (unsigned entry = 0; entry < unsigned(kStates); ++entry) {
+                const float expected = generate(entry);
+                if (std::memcmp(&expected, &state.cached_codebook[entry], sizeof(float)) != 0)
+                    return false;
+            }
+            return true;
+        };
+        state.standard_codebook_cached = matches(standard_codebook<false>);
+        state.pk16_codebook_cached = matches(standard_codebook<true>);
     }
     auto &status = state.tile_status;
     const size_t total = size_t(count);
-    // HT5 (pk16) always uses the uploaded table. For the other widths only
-    // the bit-identical standard table can use the computed codebook.
-    const bool standard = bits != 5 && state.standard_codebook_cached;
+    const bool standard = bits == 5 ? state.pk16_codebook_cached : state.standard_codebook_cached;
     const void *kernel = bits == 2
         ? (standard ? reinterpret_cast<const void *>(encode_tiles<2, true>)
                     : reinterpret_cast<const void *>(encode_tiles<2, false>))
@@ -1630,7 +1656,8 @@ int encode(Context &state, const float *tiles, const float *codebook,
         : bits == 4
         ? (standard ? reinterpret_cast<const void *>(encode_tiles<4, true>)
                     : reinterpret_cast<const void *>(encode_tiles<4, false>))
-        : reinterpret_cast<const void *>(encode_tiles<5, false>);
+        : (standard ? reinterpret_cast<const void *>(encode_tiles<5, true>)
+                    : reinterpret_cast<const void *>(encode_tiles<5, false>));
     int &resident = state.resident_ht[bits - kMinHtBits][standard];
     if (resident == 0) {
         // Block state lives in shared memory; prefer the largest carveout so

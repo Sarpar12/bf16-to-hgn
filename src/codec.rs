@@ -3352,6 +3352,33 @@ mod backend_tests {
         }
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a visible CUDA device; HT5 cutoff and parent ties"]
+    fn cuda_ht5_ties_and_changed_pk16_match_cpu() {
+        HtBackend::Cuda.preflight().unwrap();
+        let mut table = crate::ht_codebook::pk16_table().to_vec();
+        let tiles = tile_corpus(5);
+        let compare = |book: &[f32], beam| {
+            assert_eq!(
+                native_symbols(HtBackend::Cuda, &tiles, book, beam, 5),
+                native_symbols(HtBackend::Cpu, &tiles, book, beam, 5),
+                "HT5 beam={beam}"
+            );
+        };
+        compare(&table, 128);
+        // Reuse the pointer, but make many parents compete at exactly the
+        // same cost and force cutoffs inside runs spanning multiple warps.
+        for (state, entry) in table.iter_mut().enumerate() {
+            *entry = ((state.wrapping_mul(73) % 17) as f32 - 8.0) / 8.0;
+        }
+        for beam in [1, 33, 128, 256] {
+            compare(&table, beam);
+        }
+        table.copy_from_slice(crate::ht_codebook::pk16_table());
+        compare(&table, 128);
+    }
+
     #[cfg(any(feature = "hip", feature = "cuda"))]
     fn every_supported_beam_matches_cpu(backend: HtBackend) {
         backend.preflight().unwrap();
