@@ -31,47 +31,100 @@ fn independent_ht_oracle_matches_published_full_rotation_golden() {
 }
 
 #[test]
-fn independent_ht3_oracle_matches_direct_fp64_sum_at_word_and_tile_boundaries() {
-    let bytes = words(1536);
-    let su = vec![1.0; 128];
+fn independent_ht3_and_ht5_oracle_matches_direct_fp64_sum_in_second_band() {
+    let su = vec![1.00390625; 128];
     let sv = vec![0.5; 128];
-    let decoded = decode_ht_independent(&bytes, 3, 128, None, &su, &sv, &VERIFICATION_HT_CODEBOOK).unwrap();
-    // Reference deliberately reads each of the 16 state bits individually and
-    // evaluates the complete mathematical sum, not a fast Hadamard transform.
-    for (row, col) in [
-        (0usize, 0usize),
-        (1, 1),
-        (15, 8),
-        (16, 16),
-        (64, 64),
-        (127, 127),
-    ] {
-        let mut sum = 0.0f64;
-        for i in 0..128 {
-            for j in 0..128 {
-                let tile = (j / 16) * 8 + i / 16;
-                let value = (j % 16 / 8) * 128 + (i % 16) * 8 + j % 8;
-                let mut state = 0u32;
-                for bit in 0..16 {
-                    let position = (3 * (value + 1) + 768 - 16 + bit) % 768;
-                    let offset = tile * 96 + position / 32 * 4;
-                    let word = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-                    state = (state << 1) | ((word >> (31 - position % 32)) & 1);
+    for (encoding, bits) in [(Encoding::Ht3, 3), (Encoding::Ht5Pk16, 5)] {
+        let tile_bytes = 32 * bits;
+        let tile_bits = tile_bytes * 8;
+        let band_bytes = 64 * tile_bytes;
+        let bytes = words(band_bytes / 2);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oracle.hgn");
+        let plan = crate::ContainerPlan {
+            filename: "oracle.hgn".into(),
+            identity: "verify-fixture".into(),
+            tensors: vec![TensorPlan {
+                name: "lm_head.weight".into(),
+                shape: vec![256, 128],
+                encoding,
+                origin: Origin::Tensor {
+                    name: "source".into(),
+                },
+                rotation: None,
+            }],
+        };
+        let mut writer = container::Writer::create(&path, &plan).unwrap();
+        writer.write_at(0, 0, &bytes).unwrap();
+        writer.finish().unwrap();
+        let mut reader = Reader::open(&path).unwrap();
+        let encoding = reader.layout.entries[0].encoding;
+        let layout = codec::payload_layout(encoding, 256, 128).unwrap();
+        let block = read_block(&mut reader, 0, encoding, &layout, 128, 128, 128).unwrap();
+        let decoded = decode_ht_for_verification(
+            DecodeBackend::Cpu,
+            encoding,
+            &block.codes,
+            bits,
+            128,
+            None,
+            &su,
+            &sv,
+        )
+        .unwrap();
+
+        // Read each circular state bit separately and evaluate the full
+        // mathematical sum, rather than using the verifier's word window/FWHT.
+        for (row, col) in [
+            (0usize, 0usize),
+            (1, 1),
+            (15, 8),
+            (16, 16),
+            (64, 64),
+            (127, 127),
+        ] {
+            let mut sum = 0.0f64;
+            for i in 0..128 {
+                for j in 0..128 {
+                    let tile = (j / 16) * 8 + i / 16;
+                    let value = (j % 16 / 8) * 128 + (i % 16) * 8 + j % 8;
+                    let mut state = 0u16;
+                    for bit in 0..16 {
+                        let position = (bits * (value + 1) + tile_bits - 16 + bit) % tile_bits;
+                        let offset = band_bytes + tile * tile_bytes + position / 32 * 4;
+                        let word = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+                        state = (state << 1) | ((word >> (31 - position % 32)) & 1) as u16;
+                    }
+                    let mixed = if bits == 5 {
+                        u32::from(state.wrapping_mul(0x8d27))
+                            | (u32::from(state.wrapping_mul(0xb27b)) << 16)
+                    } else {
+                        u32::from(state).wrapping_mul(0x83dcd12d)
+                    };
+                    let a: i32 = mixed.to_le_bytes().iter().map(|&v| i32::from(v)).sum();
+                    let value = half::f16::from_f64(f64::from(1774 * a - 905216) / 262144.0).to_f64();
+                    let parity = ((row & i).count_ones() + (col & j).count_ones()) & 1;
+                    sum += if parity == 0 { value } else { -value };
                 }
-                let mixed = state.wrapping_mul(0x83dcd12d);
-                let a: i32 = mixed.to_le_bytes().iter().map(|&v| i32::from(v)).sum();
-                let value = half::f16::from_f64(f64::from(1774 * a - 905216) / 262144.0).to_f64();
-                let parity = ((row & i).count_ones() + (col & j).count_ones()) & 1;
-                sum += if parity == 0 { value } else { -value };
             }
+            let expected = (sum / 128.0 * f64::from(sv[row]) * f64::from(su[col])) as f32;
+            assert_eq!(
+                decoded[row * 128 + col],
+                expected,
+                "bits={bits}, row={row}, col={col}"
+            );
         }
-        assert_eq!(decoded[row * 128 + col], (sum / 256.0) as f32);
     }
 }
 
 #[test]
 fn independent_paired_oracle_distinguishes_gate_up_and_column_tiles() {
-    for bits in [3, 4] {
+    let cases: [(usize, &[f32], f32); 3] = [
+        (3, &VERIFICATION_HT_CODEBOOK, -41.6875),
+        (4, &VERIFICATION_HT_CODEBOOK, -41.6875),
+        (5, crate::ht_codebook::pk16_table(), 13.3125),
+    ];
+    for (bits, codebook, expected_up) in cases {
         let cols = 256;
         let tile_bytes = bits * 32;
         let mut bytes = vec![0u8; 256 * cols * bits / 8];
@@ -81,17 +134,23 @@ fn independent_paired_oracle_distinguishes_gate_up_and_column_tiles() {
         let mut su = vec![1.0; cols];
         su[128] = -1.0;
         let sv = vec![0.5; 128];
-        let gate = decode_ht_independent(&bytes, bits, cols, Some(false), &su, &sv, &VERIFICATION_HT_CODEBOOK).unwrap();
-        let up = decode_ht_independent(&bytes, bits, cols, Some(true), &su, &sv, &VERIFICATION_HT_CODEBOOK).unwrap();
+        let gate = decode_ht_independent(&bytes, bits, cols, Some(false), &su, &sv, codebook).unwrap();
+        let up = decode_ht_independent(&bytes, bits, cols, Some(true), &su, &sv, codebook).unwrap();
         assert_eq!((gate[0], gate[128]), (-221.0, 221.0));
-        assert_eq!((up[0], up[128]), (-41.6875, 41.6875));
+        assert_eq!((up[0], up[128]), (expected_up, -expected_up));
         assert_eq!(gate.iter().filter(|&&v| v != 0.0).count(), 2);
         assert_eq!(up.iter().filter(|&&v| v != 0.0).count(), 2);
-        assert!(
-            decode_ht_independent(&bytes[..bytes.len() - 1], bits, cols, Some(true), &su, &sv, &VERIFICATION_HT_CODEBOOK)
-                .is_err()
-        );
-        assert!(decode_ht_independent(&bytes, bits, cols, None, &su, &sv, &VERIFICATION_HT_CODEBOOK).is_err());
+        assert!(decode_ht_independent(
+            &bytes[..bytes.len() - 1],
+            bits,
+            cols,
+            Some(true),
+            &su,
+            &sv,
+            codebook,
+        )
+        .is_err());
+        assert!(decode_ht_independent(&bytes, bits, cols, None, &su, &sv, codebook).is_err());
     }
 }
 
@@ -129,8 +188,20 @@ fn independent_expert_rotation_selection_keeps_expert_offsets() {
 fn stock_ht43_expert_bands_match_independent_oracle() {
     let path =
         PathBuf::from(std::env::var_os("HT43_SMOKE_MODEL").expect("HT43_SMOKE_MODEL is required"));
-    let source = crate::hgn_source::HgnSidecar::open(&path).unwrap();
-    let mut file = File::open(&path).unwrap();
+    check_stock_expert_bands(&path, &[0x1206, 0x1208]);
+}
+
+#[test]
+#[ignore = "set HT5_SMOKE_MODEL to a read-only stock Qwen4 HT5 main file; bounded metadata/bands only"]
+fn stock_ht5_expert_bands_match_independent_oracle() {
+    let path =
+        PathBuf::from(std::env::var_os("HT5_SMOKE_MODEL").expect("HT5_SMOKE_MODEL is required"));
+    check_stock_expert_bands(&path, &[0x130a]);
+}
+
+fn check_stock_expert_bands(path: &Path, variants: &[u32]) {
+    let source = crate::hgn_source::HgnSidecar::open(path).unwrap();
+    let mut file = File::open(path).unwrap();
     let mut header = [0u8; 104];
     file.read_exact(&mut header).unwrap();
     let number = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
@@ -146,10 +217,14 @@ fn stock_ht43_expert_bands_match_independent_oracle() {
         let offset = number(&entry[136..144]);
         let size = number(&entry[144..152]);
         let variant = u32::from_le_bytes(entry[156..160].try_into().unwrap());
-        assert!(entries.insert(name, (offset, size, variant)).is_none());
+        let rows = usize::try_from(number(&entry[112..120])).unwrap();
+        let cols = usize::try_from(number(&entry[120..128])).unwrap();
+        assert!(entries
+            .insert(name, (offset, size, variant, rows, cols))
+            .is_none());
     }
     let mut read = |name: &str, relative: usize, len: usize| {
-        let &(offset, size, _) = entries.get(name).unwrap();
+        let &(offset, size, ..) = entries.get(name).unwrap();
         assert!(relative as u64 + len as u64 <= size);
         file.seek(SeekFrom::Start(offset + relative as u64))
             .unwrap();
@@ -160,14 +235,18 @@ fn stock_ht43_expert_bands_match_independent_oracle() {
     for layer in [0, 1] {
         let prefix = format!("layers.{layer}.mlp.experts");
         let expert = 3;
-        for (projection, rows, cols, band) in
-            [("gate_up_proj", 1280, 2560, 2), ("down_proj", 2560, 640, 1)]
-        {
+        for (projection, band) in [("gate_up_proj", 2), ("down_proj", 1)] {
             let name = format!("{prefix}.{projection}.weight");
-            let bits = match entries[&name].2 {
-                0x1206 => 3,
-                0x1208 => 4,
-                other => panic!("unexpected HT variant {other:x}"),
+            let (_, _, variant, rows, cols) = entries[&name];
+            assert!(
+                variants.contains(&variant),
+                "unexpected HT variant {variant:x}"
+            );
+            let (bits, codebook): (_, &[f32]) = match variant {
+                0x1206 => (3, &VERIFICATION_HT_CODEBOOK),
+                0x1208 => (4, &VERIFICATION_HT_CODEBOOK),
+                0x130a => (5, &VERIFICATION_PK16_CODEBOOK),
+                _ => unreachable!(),
             };
             let paired = projection == "gate_up_proj";
             let band_rows = if paired { 256 } else { 128 };
@@ -185,7 +264,7 @@ fn stock_ht43_expert_bands_match_independent_oracle() {
                 .map(|v| half::f16::from_le_bytes(v.try_into().unwrap()).to_f32())
                 .collect();
             for up in [false, true].into_iter().take(if paired { 2 } else { 1 }) {
-                let row = band * 128 + if up { 640 } else { 0 };
+                let row = band * 128 + if up { rows / 2 } else { 0 };
                 let output = read(
                     &format!("{prefix}.{projection}.svh"),
                     (expert * rows + row) * 2,
@@ -196,7 +275,7 @@ fn stock_ht43_expert_bands_match_independent_oracle() {
                     .map(|v| half::f16::from_le_bytes(v.try_into().unwrap()).to_f32())
                     .collect();
                 let expected =
-                    decode_ht_independent(&bytes, bits, cols, paired.then_some(up), &su, &sv, &VERIFICATION_HT_CODEBOOK)
+                    decode_ht_independent(&bytes, bits, cols, paired.then_some(up), &su, &sv, codebook)
                         .unwrap();
                 let canonical = format!("model.language_model.{prefix}.{projection}");
                 let actual = source

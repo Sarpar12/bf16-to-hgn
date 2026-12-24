@@ -3,7 +3,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 
 use crate::codec::Encoding;
@@ -172,8 +172,8 @@ impl SizeSpec {
         }
     }
 
-    fn main_identity(self, profile: OutputProfile) -> &'static str {
-        match (self.family, profile) {
+    fn main_identity(self, profile: OutputProfile) -> Result<&'static str> {
+        Ok(match (self.family, profile) {
             (ModelFamily::FlashNext, OutputProfile::V2) => "qwen3.8-flash-next-v2",
             (ModelFamily::FlashNext, OutputProfile::Ht43) => "qwen3.8-flash-next-ht43",
             (ModelFamily::FlashNext, OutputProfile::Ht4) => "qwen3.8-flash-next-ht4",
@@ -182,13 +182,18 @@ impl SizeSpec {
             (ModelFamily::Qwen4A3b, OutputProfile::Ht43) => "qwen4-35b-a3b-ht43",
             (ModelFamily::Qwen4A3b, OutputProfile::Ht4) => "qwen4-35b-a3b-ht4",
             (ModelFamily::Qwen4A3b, OutputProfile::Ht32) => "qwen4-35b-a3b-ht32",
-        }
+            (ModelFamily::Qwen4A3b, OutputProfile::Ht5) => "qwen4-35b-a3b-ht5",
+            (ModelFamily::FlashNext, OutputProfile::Ht5) => {
+                bail!("HT5 is only supported for Qwen4-35B-A3B")
+            }
+        })
     }
 
-    fn ngram_identity(self) -> &'static str {
-        match self.family {
-            ModelFamily::FlashNext => "qwen3.8-flash-next-ngram",
-            ModelFamily::Qwen4A3b => "qwen4-35b-a3b-ngram",
+    fn ngram_identity(self, profile: OutputProfile) -> &'static str {
+        match (self.family, profile) {
+            (ModelFamily::FlashNext, _) => "qwen3.8-flash-next-ngram",
+            (ModelFamily::Qwen4A3b, OutputProfile::Ht5) => "qwen4-35b-a3b-ht4-ngram",
+            (ModelFamily::Qwen4A3b, _) => "qwen4-35b-a3b-ngram",
         }
     }
 
@@ -199,10 +204,11 @@ impl SizeSpec {
         }
     }
 
-    fn ngram_filename(self) -> &'static str {
-        match self.family {
-            ModelFamily::FlashNext => "qwen38-flash-next-ngram.hgn",
-            ModelFamily::Qwen4A3b => "qwen4-35b-a3b-ngram.hgn",
+    fn ngram_filename(self, profile: OutputProfile) -> String {
+        if self.family == ModelFamily::FlashNext {
+            "qwen38-flash-next-ngram.hgn".into()
+        } else {
+            format!("{}.hgn", self.ngram_identity(profile))
         }
     }
 
@@ -296,6 +302,10 @@ impl SizeSpec {
             ModelFamily::Qwen4A3b => "Qwen4MoeForConditionalGeneration",
         }
     }
+}
+
+pub(crate) fn is_deltanet_scalar(name: &str) -> bool {
+    name.ends_with(".linear_attn.A_log") || name.ends_with(".linear_attn.dt_bias")
 }
 
 fn detect_size(config: &Value) -> Result<SizeSpec> {
@@ -501,7 +511,7 @@ impl Contract {
         };
         let dtype = if encoding == Encoding::I64 {
             SourceDtype::I64
-        } else if name.ends_with(".linear_attn.A_log") || name.ends_with(".linear_attn.dt_bias") {
+        } else if is_deltanet_scalar(&name) {
             SourceDtype::Bf16OrF32
         } else {
             SourceDtype::Bf16
@@ -513,6 +523,7 @@ impl Contract {
             | Encoding::Ht2
             | Encoding::HtPk16
             | Encoding::Ht3Pk16
+            | Encoding::Ht5Pk16
             | Encoding::I4r => {
                 let base = name.strip_suffix(".weight").unwrap();
                 let experts = shape.len() == 3;
@@ -590,10 +601,11 @@ impl Contract {
         }
     }
 
-    fn ht4(&self) -> Encoding {
-        match self.size.family {
-            ModelFamily::Qwen4A3b => Encoding::HtPk16,
-            ModelFamily::FlashNext => Encoding::Ht,
+    fn trunk_ht(&self) -> Encoding {
+        match (self.size.family, self.profile) {
+            (ModelFamily::Qwen4A3b, OutputProfile::Ht5) => Encoding::Ht5Pk16,
+            (ModelFamily::Qwen4A3b, _) => Encoding::HtPk16,
+            (ModelFamily::FlashNext, _) => Encoding::Ht,
         }
     }
 
@@ -607,7 +619,7 @@ impl Contract {
     fn add_layer(&mut self, prefix: &str, full_attention: bool, mtp: bool, layer: u64) {
         let s = self.size;
         let h = s.hidden;
-        let dense = if mtp { Encoding::Q8G64 } else { self.ht4() };
+        let dense = if mtp { Encoding::Q8G64 } else { self.trunk_ht() };
         let hyper = if mtp || self.profile.uses_q8_hyper() {
             Encoding::Q8G64
         } else {
@@ -616,16 +628,21 @@ impl Contract {
         self.add_mixer(&format!("{prefix}attn_hyper_connection."), hyper, true);
         self.add_mixer(&format!("{prefix}mlp_hyper_connection."), hyper, true);
         if full_attention {
+            let kv_indexer = if !mtp && self.profile == OutputProfile::Ht5 {
+                Encoding::Q8S32
+            } else {
+                dense
+            };
             self.add_main_group(
                 &format!("{prefix}self_attn."),
                 &[
                     ("q_proj.weight", &[s.q_out(), h], dense),
-                    ("k_proj.weight", &[s.kv_out(), h], dense),
-                    ("v_proj.weight", &[s.kv_out(), h], dense),
+                    ("k_proj.weight", &[s.kv_out(), h], kv_indexer),
+                    ("v_proj.weight", &[s.kv_out(), h], kv_indexer),
                     ("o_proj.weight", &[h, s.o_in()], dense),
                     ("q_norm.weight", &[HEAD_DIM], Encoding::Bf16),
                     ("k_norm.weight", &[HEAD_DIM], Encoding::Bf16),
-                    ("indexer.index_qk_proj.weight", &[INDEXER_QK_OUT, h], dense),
+                    ("indexer.index_qk_proj.weight", &[INDEXER_QK_OUT, h], kv_indexer),
                     ("indexer.q_layernorm.weight", &[128], Encoding::Bf16),
                     ("indexer.k_layernorm.weight", &[128], Encoding::Bf16),
                 ],
@@ -653,8 +670,8 @@ impl Contract {
             Encoding::Q4Cp
         } else if self.profile == OutputProfile::V2 {
             Encoding::I4r
-        } else if self.profile == OutputProfile::Ht4 {
-            self.ht4()
+        } else if matches!(self.profile, OutputProfile::Ht4 | OutputProfile::Ht5) {
+            self.trunk_ht()
         } else if self.profile == OutputProfile::Ht32 {
             if layer % 2 == 0 {
                 self.ht3()
@@ -663,7 +680,7 @@ impl Contract {
                 Encoding::Ht2
             }
         } else if layer % 2 == 0 {
-            self.ht4()
+            self.trunk_ht()
         } else {
             self.ht3()
         };
@@ -725,8 +742,13 @@ fn expected_contract(profile: OutputProfile, size: SizeSpec) -> Contract {
     };
     let h = size.hidden;
     let hc = size.hc_width();
-    contract.add_main("embed_tokens.weight".into(), &[VOCAB, h], Encoding::Q4Cp);
-    contract.add_main("lm_head.weight".into(), &[VOCAB, h], contract.ht4());
+    let embedding = if profile == OutputProfile::Ht5 {
+        Encoding::Bf16
+    } else {
+        Encoding::Q4Cp
+    };
+    contract.add_main("embed_tokens.weight".into(), &[VOCAB, h], embedding);
+    contract.add_main("lm_head.weight".into(), &[VOCAB, h], contract.trunk_ht());
     let hyper = if profile.uses_q8_hyper() {
         Encoding::Q8G64
     } else {
@@ -827,6 +849,7 @@ fn plan_contract(
     profile: OutputProfile,
 ) -> Result<ConversionPlan> {
     let size = detect_size(config)?;
+    let identity = size.main_identity(profile)?;
     validate_config(config, size)?;
     let mut contract = expected_contract(profile, size);
     let main_sources = contract
@@ -886,12 +909,13 @@ fn plan_contract(
             "unexpected source tensor {name}"
         );
     }
-    for tensor in &mut contract.main {
-        if let Origin::Tensor { name } = &tensor.origin {
-            if tensors[name].dtype == Dtype::F32
-                && (name.ends_with(".linear_attn.A_log") || name.ends_with(".linear_attn.dt_bias"))
-            {
-                tensor.encoding = Encoding::F32;
+    // The published HT5 layout keeps DeltaNet's scalar parameters in BF16.
+    if profile != OutputProfile::Ht5 {
+        for tensor in &mut contract.main {
+            if let Origin::Tensor { name } = &tensor.origin {
+                if tensors[name].dtype == Dtype::F32 && is_deltanet_scalar(name) {
+                    tensor.encoding = Encoding::F32;
+                }
             }
         }
     }
@@ -902,12 +926,12 @@ fn plan_contract(
         files: vec![
             ContainerPlan {
                 filename: "model.hgn".into(),
-                identity: size.main_identity(profile).into(),
+                identity: identity.into(),
                 tensors: contract.main,
             },
             ContainerPlan {
-                filename: size.ngram_filename().into(),
-                identity: size.ngram_identity().into(),
+                filename: size.ngram_filename(profile),
+                identity: size.ngram_identity(profile).into(),
                 tensors: vec![TensorPlan {
                     name: "layers.1.ple.ngram_embedding.weight".into(),
                     shape: vec![NGRAM_PARTS, size.ngram_rows, size.ngram_width],
@@ -1052,7 +1076,11 @@ mod tests {
     }
 
     fn metadata() -> BTreeMap<String, TensorInfo> {
-        expected_contract(OutputProfile::V2, SizeSpec::flash_next())
+        metadata_for(SizeSpec::flash_next())
+    }
+
+    fn metadata_for(size: SizeSpec) -> BTreeMap<String, TensorInfo> {
+        expected_contract(OutputProfile::V2, size)
             .sources
             .into_iter()
             .map(|(name, expected)| {
@@ -1577,6 +1605,72 @@ mod tests {
             OutputProfile::Ht4.policy_for_architecture("qwen4_moe"),
             "bf16-hgn-ht4-pk16-rtn-nf4-signed-rms-trellis-v1"
         );
+    }
+
+    #[test]
+    fn a3b_ht5_plan_matches_published_tensor_policy_and_file_sizes() {
+        let size = SizeSpec::qwen4_a3b();
+        let mut qwen = config();
+        qwen["architectures"] = json!(["Qwen4MoeForConditionalGeneration"]);
+        for (path, value) in size.integer_config() {
+            *qwen.pointer_mut(path).unwrap() = json!(value);
+        }
+        for (path, value) in size.string_config() {
+            *qwen.pointer_mut(path).unwrap() = json!(value);
+        }
+        qwen["text_config"]["layer_types"].as_array_mut().unwrap().truncate(40);
+        let mut source = metadata_for(size);
+        for (name, info) in &mut source {
+            if is_deltanet_scalar(name) {
+                info.dtype = Dtype::F32;
+                info.size *= 2;
+            }
+        }
+        let plan = plan_contract(&qwen, &source, SourceKind::Hf, OutputProfile::Ht5).unwrap();
+        let previous = plan_contract(&qwen, &source, SourceKind::Hf, OutputProfile::Ht4).unwrap();
+        let main = &plan.files[0];
+        assert_eq!(main.identity, "qwen4-35b-a3b-ht5");
+        assert_eq!(main.tensors.len(), 1627);
+        for (encoding, count) in [
+            (Encoding::Ht5Pk16, 311),
+            (Encoding::Q8S32, 30),
+            (Encoding::Bf16, 298),
+            (Encoding::F16, 622),
+            (Encoding::I64, 3),
+            (Encoding::Q4Cp, 103),
+            (Encoding::Q8G64, 260),
+        ] {
+            assert_eq!(count_store(&main.tensors, encoding), count, "{encoding:?}");
+        }
+        assert_eq!(tensor(&main.tensors, "embed_tokens.weight").encoding, Encoding::Bf16);
+        for layer in 0..40 {
+            let prefix = format!("layers.{layer}");
+            let expert = tensor(&main.tensors, &format!("{prefix}.mlp.experts.gate_up_proj.weight"));
+            assert_eq!(expert.encoding, Encoding::Ht5Pk16);
+            assert_eq!(expert.shape, [256, 1024, 2048]);
+            if layer % 4 == 3 {
+                for name in ["k_proj", "v_proj", "indexer.index_qk_proj"] {
+                    let stem = format!("{prefix}.self_attn.{name}");
+                    let weight = tensor(&main.tensors, &format!("{stem}.weight"));
+                    assert_eq!(weight.encoding, Encoding::Q8S32);
+                    assert!(weight.rotation.is_none());
+                    assert!(!main.tensors.iter().any(|t| {
+                        t.name == format!("{stem}.suh") || t.name == format!("{stem}.svh")
+                    }));
+                }
+            }
+        }
+        assert!(main
+            .tensors
+            .iter()
+            .filter(|t| t.name.starts_with("mtp."))
+            .all(|t| t == tensor(&previous.files[0].tensors, &t.name)));
+        assert_eq!(plan.files[1].filename, "qwen4-35b-a3b-ht4-ngram.hgn");
+        for (file, bytes) in plan.files.iter().zip([23_409_033_216, 20_480_459_076, 893_196_800]) {
+            assert_eq!(crate::container::layout(file).unwrap().file_size, bytes);
+        }
+        let rejected = plan_contract(&config(), &metadata(), SourceKind::Hf, OutputProfile::Ht5);
+        assert!(rejected.unwrap_err().to_string().contains("only supported for Qwen4-35B-A3B"));
     }
 
     #[test]

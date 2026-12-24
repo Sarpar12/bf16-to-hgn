@@ -1,6 +1,8 @@
 use bf16_to_hgn::codec::{encode_rows, generate_signs, ht_row_scales, Encoding, QuantMeta};
 #[cfg(any(feature = "cuda", feature = "hip"))]
-use bf16_to_hgn::codec::HtBackend;
+use bf16_to_hgn::codec::{decode_ht_gate_up_band, encode_ht_gate_up_bands, HtBackend};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use bf16_to_hgn::verify_gpu::{decode_ht, DecodeBackend};
 
 fn values(rows: usize, cols: usize, salt: usize) -> Vec<f32> {
     (0..rows * cols)
@@ -88,6 +90,86 @@ fn multiple_bands_match_concatenated_cpu_bands(backend: HtBackend) {
                 "{encoding:?} {rows}x{cols}"
             );
         }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a visible CUDA device"]
+fn cuda_ht5_paired_round_trip_matches_cpu() {
+    ht5_paired_round_trip_matches_cpu(HtBackend::Cuda, DecodeBackend::Cuda);
+}
+
+#[cfg(feature = "hip")]
+#[test]
+#[ignore = "requires a visible gfx1151 HIP device"]
+fn hip_ht5_paired_round_trip_matches_cpu() {
+    ht5_paired_round_trip_matches_cpu(HtBackend::Hip, DecodeBackend::Hip);
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+fn ht5_paired_round_trip_matches_cpu(encoder: HtBackend, decoder: DecodeBackend) {
+    encoder.preflight().unwrap();
+    let (rows, cols) = (128, 128);
+    let gate = values(rows, cols, 7);
+    let up = values(rows, cols, 8);
+    let su = generate_signs(11, "su", cols);
+    let gate_sv = ht_row_scales(&gate, rows, cols, &generate_signs(11, "gate", rows)).unwrap();
+    let up_sv = ht_row_scales(&up, rows, cols, &generate_signs(11, "up", rows)).unwrap();
+    let gate_meta = QuantMeta {
+        su: &su,
+        sv: &gate_sv,
+        ht_beam: 128,
+        ..QuantMeta::default()
+    };
+    let up_meta = QuantMeta {
+        sv: &up_sv,
+        ..gate_meta
+    };
+
+    let encoding = Encoding::Ht5Pk16;
+    let expected = encode_ht_gate_up_bands(encoding, &gate, &up, cols, &gate_meta, &up_meta).unwrap();
+    let actual = encode_ht_gate_up_bands(
+        encoding,
+        &gate,
+        &up,
+        cols,
+        &QuantMeta {
+            ht_backend: encoder,
+            ..gate_meta
+        },
+        &QuantMeta {
+            ht_backend: encoder,
+            ..up_meta
+        },
+    )
+    .unwrap();
+    assert_eq!(actual.len(), (cols / 16) * 16 * 160);
+    assert_eq!(actual, expected);
+
+    // HT5 decode accepts the non-unit half input rotations found in shipped
+    // files. Check both offsets against the CPU using the actual GPU payload.
+    let decode_su: Vec<_> = su
+        .iter()
+        .enumerate()
+        .map(|(col, sign)| if col % 2 == 0 { *sign * 0.5 } else { *sign * 1.5 })
+        .collect();
+    let codebook = encoding.ht_codebook_table().unwrap();
+    for (offset, meta) in [(0, gate_meta), (8, up_meta)] {
+        let meta = QuantMeta {
+            su: &decode_su,
+            ..meta
+        };
+        let expected =
+            decode_ht_gate_up_band(encoding, &actual, cols, offset == 8, &meta).unwrap();
+        let decoded = decode_ht(
+            decoder, &actual, rows, cols, 5, meta.su, meta.sv, 16, offset, codebook,
+        )
+        .unwrap();
+        assert!(
+            decoded.iter().map(|v| v.to_bits()).eq(expected.iter().map(|v| v.to_bits())),
+            "HT5 decode differs from CPU at projection tile offset {offset}"
+        );
     }
 }
 

@@ -450,6 +450,38 @@ fn ht43_hf_matrix_fixture_converts_with_explicit_canonical_provenance() -> Resul
 }
 
 #[test]
+fn ht5_hf_matrix_fixture_converts_and_verifies_mixed_precision() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let profile = OutputProfile::Ht5;
+    let (snapshot, plan) = support::matrix_fixture(temporary.path(), profile)?;
+    let output = temporary.path().join("ht5");
+    let options = Options {
+        profile,
+        ..options()
+    };
+    conversion::convert(&snapshot, &plan, &output, &options, &Progress::disabled())?;
+    let report = verify::verify(
+        &snapshot,
+        &plan,
+        &output,
+        DecodeBackend::Cpu,
+        &Progress::disabled(),
+    )?;
+    assert_eq!(report.source_tensors, snapshot.tensors.len());
+
+    let reader = container::Reader::open(&output.join("model.hgn"))?;
+    for (name, encoding, size) in [
+        ("layers.0.self_attn.q_proj.weight", Encoding::Ht5Pk16, 10_240),
+        ("layers.0.self_attn.k_proj.weight", Encoding::Q8S32, 240),
+        ("layers.0.linear_attn.A_log", Encoding::Bf16, 8),
+    ] {
+        let entry = reader.layout.entries.iter().find(|entry| entry.name == name).unwrap();
+        assert_eq!((entry.encoding, entry.size), (encoding, size));
+    }
+    Ok(())
+}
+
+#[test]
 fn imported_f32_bf16_boundary_preserves_source_and_rounds_once() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let (assets, _) = support::fixture(temporary.path())?;

@@ -17,6 +17,8 @@ pub enum OutputProfile {
     Ht4,
     /// Experimental: HT43 minus one bit — even HT3 / odd HT2 experts.
     Ht32,
+    /// Qwen4-35B-A3B: HT5 pk16 trunk and experts with mixed-precision attention.
+    Ht5,
 }
 impl OutputProfile {
     pub fn policy(self) -> &'static str {
@@ -25,6 +27,7 @@ impl OutputProfile {
             Self::Ht43 => "bf16-hgn-ht43-rtn-nf4-signed-rms-trellis-v1",
             Self::Ht4 => "bf16-hgn-ht4-rtn-nf4-signed-rms-trellis-v1",
             Self::Ht32 => "bf16-hgn-ht32-rtn-nf4-signed-rms-trellis-v1",
+            Self::Ht5 => "bf16-hgn-ht5-pk16-q8s32-nf4-signed-rms-trellis-v1",
         }
     }
 
@@ -35,16 +38,16 @@ impl OutputProfile {
                 Self::Ht4 => "bf16-hgn-ht4-pk16-rtn-nf4-signed-rms-trellis-v1",
                 Self::Ht43 => "bf16-hgn-ht43-pk16-rtn-nf4-signed-rms-trellis-v1",
                 Self::Ht32 => "bf16-hgn-ht32-pk16-rtn-nf4-signed-rms-trellis-v1",
-                Self::V2 => self.policy(),
+                Self::V2 | Self::Ht5 => self.policy(),
             }
         } else {
             self.policy()
         }
     }
 
-    /// HT43/HT4/HT32 keep Q8G64 trunk hyper-connection mixers (v2 uses Q6G64).
+    /// The HT profiles use Q8G64 trunk hyper-connection mixers; v2 uses Q6G64.
     pub fn uses_q8_hyper(self) -> bool {
-        matches!(self, Self::Ht43 | Self::Ht4 | Self::Ht32)
+        self != Self::V2
     }
 }
 

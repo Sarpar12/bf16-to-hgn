@@ -64,7 +64,9 @@ pub fn validate_plan(
                     );
                     let expected = match tensor.encoding {
                         Encoding::Bf16
-                            if snapshot.kind() != SourceKind::Hf && info.dtype == Dtype::F32 =>
+                            if info.dtype == Dtype::F32
+                                && (snapshot.kind() != SourceKind::Hf
+                                    || crate::architecture::is_deltanet_scalar(name)) =>
                         {
                             Dtype::F32
                         }

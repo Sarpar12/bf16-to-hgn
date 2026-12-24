@@ -1,22 +1,22 @@
-# HF / HGN / GGUF → native v2, HT43, HT4, or experimental HT32 HGN
+# HF / HGN / GGUF → native v2, HT43, HT4, HT5, or experimental HT32 HGN
 
-Local fork of `bf16-to-hgn` for HT4 / HT32 expert profiles. A standalone Rust
-CLI with a vendored C++ trellis encoder. The default output profile remains
-**v2**; `--profile ht43` keeps even-layer HT4 / odd-layer HT3 experts;
-`--profile ht4` encodes **every** routed trunk expert as HT4 (no HT3);
-`--profile ht32` is **experimental** (HT43 minus one bit: even HT3 / odd HT2;
-store variant `0x1204` for HT2 until peonist publishes an official id). All
-weights come from the supplied inputs: no stock checkpoint, MTP head, vision
-tower, n-gram table, learned codebook, or hidden calibration data is
-substituted.
+A standalone Rust CLI with a vendored C++ trellis encoder. The default output
+profile is **v2**. `--profile ht43` uses even-layer HT4 / odd-layer HT3 experts;
+`--profile ht4` uses HT4 for every routed trunk expert. `--profile ht5` is for
+Qwen4-35B-A3B only: it uses HT5 `pk16` for trunk and expert weights, `Q8S32`
+for full-attention K/V/indexer projections, and BF16 for the token embedding.
+`--profile ht32` is **experimental** (even HT3 / odd HT2 experts, with HT2 store
+variant `0x1204`). All weights come from the supplied inputs: no stock
+checkpoint, MTP head, vision tower, n-gram table, learned codebook, or hidden
+calibration data is substituted.
 
 ## Support boundary
 
-Only complete **Qwen3.8 Flash-Next** weights are accepted:
-`Qwen4ExpForConditionalGeneration`, `model_type=qwen4_exp`, and the fixed
-Flash-Next configuration, canonical tensor inventory and shapes. Other
-architectures, missing or unexpected tensors, incompatible configuration,
-and unsupported encodings fail before output publication.
+HF and HGN inputs support complete **Qwen3.8 Flash-Next** (`qwen4_exp`) and
+**Qwen4-35B-A3B** (`qwen4_moe`) weights with their canonical configuration,
+tensor inventory and shapes. GGUF input is Flash-Next only. Missing or
+unexpected tensors, incompatible configuration, and unsupported encodings
+fail before output publication.
 
 - **HF:** an indexed safetensors snapshot directory, including all split
   shards and required assets. Weights must be BF16; the three PLE hash
@@ -24,11 +24,10 @@ and unsupported encodings fail before output publication.
   `dt_bias`. Quantized safetensors are not supported. HF gains and DeltaNet
   heads are already in canonical training order; no GGUF-style transform
   is applied. The rank-five vision patch kernel is flattened row-major.
-- **HGN:** a model file or directory containing one model, with identity
-  `qwen3.8-flash-next-v2`, `qwen3.8-flash-next-ht43`,
-  `qwen3.8-flash-next-ht4`, or experimental `qwen3.8-flash-next-ht32`,
-  container version 1 or 2. Native append-only r2 files are supported: live
-  payloads may be out of table order, with unreachable old payloads/gaps.
+- **HGN:** a model file or directory containing one model, container version 1
+  or 2. Supported identities are `qwen3.8-flash-next-{v2,ht43,ht4,ht32}` and
+  `qwen4-35b-a3b-{v2,ht43,ht4,ht32,ht5}`. Native append-only r2 files can
+  have live payloads out of table order, with unreachable old payloads/gaps.
   Live spans must remain valid, aligned, disjoint and within the declared
   actual file size. Separate overlay application is not supported.
 - **GGUF:** little-endian v2/v3 files with `general.architecture=qwen4exp`
@@ -52,12 +51,12 @@ types. Decode is still the hand-rolled Rust path in `src/gguf_decode.rs` (plus
 
 Supported **native HGN store/variant pairs, exhaustively**:
 BF16 `0/0`, F32 `1/0`, F16 `2/0`, I64 `4/0`, Q4C-P `5/2`,
-Q8G64 `7/0`, FP8G `10/0` (stacked n-gram table only), HT2 `16/0x1204`
-(experimental), HT3 `16/0x1206`, HT4 `16/0x1208`, I4R `23/128`, Q6G64 `24/64`.
-Other pairs are rejected,
-including I32, Q8S32, Q6_K, IQ4_NL, Q4A/Q5A and GGUF-native n-gram stores
-inside HGN. GGUF type support does **not** imply support for the corresponding
-direct-import HGN store.
+Q8G64 `7/0`, FP8G `10/0` (stacked n-gram table only), Q8S32 `11/0`,
+HT2 `16/0x1204` (experimental), HT3 `16/0x1206` or `16/0x1306`,
+HT4 `16/0x1208` or `16/0x1308`, HT5 `16/0x130a`, I4R `23/128`, and
+Q6G64 `24/64`. Other pairs are rejected, including I32, Q6_K, IQ4_NL,
+Q4A/Q5A, and GGUF-native n-gram stores inside HGN. GGUF type support does
+**not** imply support for the corresponding direct-import HGN store.
 
 HGN/GGUF floats are decoded on demand to canonical F32 without an intermediate
 BF16 rounding; I64 remains exact. HGN decoding undoes native rotations and
@@ -80,17 +79,16 @@ categories, not an entire trunk. `--ngram` is required if
 
 For **HGN**, `--assets` defaults to the model's parent directory. Categories
 already embedded need no sidecar. Missing categories require explicit
-`--mtp`, `--vision`, `--ngram`, or existing standard-named siblings
-`qwen38-flash-next-{mtp,vision,ngram}.hgn`; duplicate sources fail. No search
-for stock weights or fallback to another checkpoint occurs.
+`--mtp`, `--vision`, `--ngram`, or standard-named siblings for the model
+family. Duplicate sources fail. No search for stock weights or fallback to
+another checkpoint occurs.
 
-The assets directory must contain matching config/tokenizer files listed
-below. A converter output can be reimported with
-`--assets /path/to/previous-output/tokenizer`; its root is not a flat tokenizer
-assets directory. To retain optional processor configs as well, supply a
-matching flat assets directory containing them. Structure checks cannot prove
-that independently supplied sidecars/assets came from the same checkpoint;
-that provenance is the caller's responsibility.
+Generated packs can be reimported from their output directory. For a
+published Qwen4 HT5 bundle without `config.json`, use
+`--assets /path/to/bf16-snapshot` with its matching config and flattened
+tokenizer assets. Matching optional processor configs can be supplied there
+too. Structure checks cannot prove that independently supplied sidecars
+and assets came from the same checkpoint.
 
 The binary format is pinned to [hgn-spec 1.1.0](https://github.com/jtsylve/hgn-spec/tree/79e75fd4ae7642478823525b0a3212951f584af5)
 (`79e75fd4ae7642478823525b0a3212951f584af5`).
@@ -196,7 +194,7 @@ qualify different toolchains/devices separately.
 ## Commands
 
 `--source-format hf|hgn|gguf` is optional when the index/file magic is
-unambiguous. `inspect`, `plan` and `convert` accept `--profile v2|ht43|ht4|ht32`;
+unambiguous. `inspect`, `plan` and `convert` accept `--profile v2|ht43|ht4|ht32|ht5`;
 omitting it selects v2. `verify` derives the profile and encoding options
 from `conversion-manifest.json`, not a CLI profile override.
 
@@ -211,11 +209,27 @@ describe these choices without loading a GPU.
 
 `verify --decode-backend cpu|hip|cuda` selects the verifier's runtime decoder
 independently of the encoder backend recorded in the manifest. CPU is the
-default. HIP and CUDA accelerate I4R and independent HT3/HT4 decoding and
+default. HIP and CUDA accelerate I4R and independent HT decoding and
 inverse rotations, including paired HT bands. Other codecs, source import
 decoding/I/O, SHA-256/XOR checks, layout/padding/metadata validation and
 sequential F64 error accumulation stay on CPU. GPU verification does not
 re-encode the weights or skip checks.
+
+For Qwen4 HT5 on an NVIDIA L4:
+
+```sh
+CXX=g++-12 NVCC=nvcc HGN_CUDA_ARCH=89 cargo build --release --locked --features cuda
+target/release/bf16-to-hgn inspect --source "$BF16" --profile ht5
+target/release/bf16-to-hgn convert --source "$BF16" --output "$OUT" \
+  --profile ht5 --ht-backend cuda --q4cp-backend cuda
+target/release/bf16-to-hgn verify --source "$BF16" --output "$OUT" \
+  --decode-backend cuda
+```
+
+`$OUT` must not exist before conversion. It receives `model.hgn` and its
+lookup table, vision weights and tokenizer. Select `model.hgn` explicitly
+in Halogen 0.24.0 or later. The encoding policy uses signed row RMS and fixed
+NF4 where applicable; it does not reproduce the publisher's calibration.
 
 Conversion and verification draw a compact indicatif block on terminal
 stderr, ordered from overall to local work and laid out again for the

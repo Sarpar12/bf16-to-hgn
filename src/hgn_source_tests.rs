@@ -85,6 +85,14 @@ fn write_fixture(path: &Path, tensors: &[Tensor], reversed: bool) {
     fs::write(path, bytes).unwrap();
 }
 
+fn set_identity(path: &Path, identity: &str) {
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start(40)).unwrap();
+    let mut field = [0u8; 64];
+    field[..identity.len()].copy_from_slice(identity.as_bytes());
+    file.write_all(&field).unwrap();
+}
+
 fn f32_tensor(name: &str, values: &[f32]) -> Tensor {
     tensor(
         name,
@@ -317,6 +325,30 @@ fn decodes_planar_and_affine_formats_from_independent_bytes() {
 }
 
 #[test]
+fn q8s32_reads_signed_groups_across_padded_rows() {
+    let mut data = vec![0u8; 160];
+    data[..32].fill((-3i8) as u8);
+    data[32..64].fill(5);
+    data[64..68].copy_from_slice(&halves(&[0.5, 4.0]));
+    data[80..112].fill((-14i8) as u8);
+    data[112..144].fill((-5i8) as u8);
+    data[144..148].copy_from_slice(&halves(&[0.5, 0.25]));
+    let name = "layers.3.self_attn.k_proj.weight";
+    let (_temp, path) = fixture(&[tensor(name, 11, 0, &[2, 64], data)], false);
+    let source = HgnSidecar::open(&path).unwrap();
+    let canonical = format!("model.language_model.{name}");
+    let expected = [[-1.5; 32], [20.0; 32], [-7.0; 32], [-1.25; 32]].concat();
+    assert_eq!(
+        source.read_f32(&canonical, 30, 67).unwrap(),
+        expected[30..97]
+    );
+    assert_eq!(
+        source.read_f32(&canonical, 110, 18).unwrap(),
+        expected[110..]
+    );
+}
+
+#[test]
 fn splits_ngram_table_into_exact_canonical_shard_ranges() {
     let mut bytes: Vec<_> = (0..640)
         .map(|index| [0, 0x38, 0xb8, 0x7f][index % 4])
@@ -378,7 +410,12 @@ fn ht_stored(bytes: &[u8], tile: usize, value: usize, bits: usize) -> f64 {
         );
         state = (state << 1) | ((word >> (31 - position % 32)) & 1) as u16;
     }
-    let hashed = u32::from(state).wrapping_mul(0x83dcd12d);
+    let hashed = if bits == 5 {
+        u32::from(state.wrapping_mul(0x8d27))
+            | (u32::from(state.wrapping_mul(0xb27b)) << 16)
+    } else {
+        u32::from(state).wrapping_mul(0x83dcd12d)
+    };
     let sum: i32 = hashed
         .to_le_bytes()
         .iter()
@@ -428,16 +465,16 @@ fn ht_oracle(
 }
 
 #[test]
-fn ht3_ht4_inverse_uses_paired_gate_up_tiles_and_per_expert_scales() {
+fn ht_inverse_uses_paired_gate_up_tiles_and_per_expert_scales() {
     let rows = 512;
     let cols = 256;
     let experts = 2;
-    for bits in [3, 4] {
+    for (bits, variant) in [(3, 0x1206), (4, 0x1208), (5, 0x130a)] {
         let data: Vec<_> = (0..experts * rows * cols * bits / 8)
             .map(|index| ((index * 73 + index / 5 * 17 + 19) % 256) as u8)
             .collect();
         let su: Vec<_> = (0..cols)
-            .map(|i| if i % 3 == 0 { -0.5 } else { 1.0 })
+            .map(|i| if i % 3 == 0 { -0.99609375 } else { 1.00390625 })
             .collect();
         let sv: Vec<_> = (0..experts * rows)
             .map(|i| (i % 11 + 1) as f32 / 16.0 * if i % 2 == 0 { -1.0 } else { 1.0 })
@@ -447,7 +484,7 @@ fn ht3_ht4_inverse_uses_paired_gate_up_tiles_and_per_expert_scales() {
             tensor(
                 &format!("{base}.gate_up_proj.weight"),
                 16,
-                if bits == 3 { 0x1206 } else { 0x1208 },
+                variant,
                 &[experts as u64, rows as u64, cols as u64],
                 data.clone(),
             ),
@@ -679,6 +716,7 @@ fn assembles_sidecars_without_substitutions_and_protects_every_input() {
         owners: BTreeMap::new(),
         config: json!({}),
         assets_root: main_temp.path().to_owned(),
+        tokenizer_root: main_temp.path().to_owned(),
         assets: BTreeMap::new(),
     };
     source
@@ -751,6 +789,7 @@ fn ngram_heads_must_fit_the_assembled_table() {
             owners: BTreeMap::new(),
             config: json!({}),
             assets_root: temp.path().to_owned(),
+            tokenizer_root: temp.path().to_owned(),
             assets: BTreeMap::new(),
         };
         source.attach(HgnSidecar::open(&path).unwrap()).unwrap();
@@ -769,13 +808,7 @@ fn public_open_assembles_assets_and_existing_siblings_without_architecture_bypas
     write_fixture(&model, &[f32_tensor("lm_head.weight", &[1.25])], false);
     // Exercise the production source-assembly entrypoint without adding a test
     // flag to it. This metadata-only fixture is still rejected by the planner.
-    let mut file = OpenOptions::new().write(true).open(&model).unwrap();
-    file.seek(SeekFrom::Start(40)).unwrap();
-    let mut identity = [0u8; 64];
-    let native = b"qwen3.8-flash-next-v2";
-    identity[..native.len()].copy_from_slice(native);
-    file.write_all(&identity).unwrap();
-    drop(file);
+    set_identity(&model, "qwen3.8-flash-next-v2");
     for &name in REQUIRED_ASSETS {
         fs::write(root.join(name), b"{}").unwrap();
     }
@@ -824,6 +857,118 @@ fn public_open_assembles_assets_and_existing_siblings_without_architecture_bypas
         }
         assert!(crate::architecture::plan(&source, &crate::manifest::Options::default()).is_err());
         source.check_unchanged().unwrap();
+    }
+}
+
+#[test]
+fn qwen4_reimport_resolves_bundle_companions_and_assets_without_substitution() {
+    for (filename, ngram_name) in [
+        ("qwen4-35b-a3b-ht5.hgn", "qwen4-35b-a3b-ht4-ngram.hgn"),
+        ("model.hgn", "qwen4-35b-a3b-ht4-ngram.hgn"),
+        ("model.hgn", "qwen4-35b-a3b-ngram.hgn"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let generated = filename == "model.hgn";
+        let model = root.join(filename);
+        write_fixture(
+            &model,
+            &[
+                f32_tensor("lm_head.weight", &[1.25]),
+                f32_tensor("mtp.fc_hidden.weight", &[3.75]),
+            ],
+            false,
+        );
+        set_identity(&model, "qwen4-35b-a3b-ht5");
+        let ngram = root.join(ngram_name);
+        let mut table = vec![0x38; 128];
+        table.extend_from_slice(&0.25f32.to_le_bytes());
+        write_fixture(&ngram, &[tensor(NGRAM, 10, 0, &[1, 1, 128], table)], false);
+        let vision = root.join("qwen4-35b-a3b-vision.hgn");
+        write_fixture(
+            &vision,
+            &[f32_tensor("visual.pos_embed.weight", &[2.5])],
+            false,
+        );
+        let mtp = root.join("qwen4-35b-a3b-drafter-v2.hgn");
+        write_fixture(&mtp, &[f32_tensor("mtp.fc_hidden.weight", &[99.0])], false);
+        let dflash = root.join("qwen4-35b-a3b-dflash2-ht5-mixed.hgn");
+        fs::write(&dflash, b"not a model input").unwrap();
+        let mut options = SourceOptions::default();
+
+        let assets = if generated {
+            root.to_owned()
+        } else {
+            fs::create_dir(root.join("tokenizer")).unwrap();
+            fs::write(root.join("tokenizer/tokenizer.json"), b"pack tokenizer").unwrap();
+            let error = HgnSource::open(root, &options).unwrap_err();
+            assert!(error.to_string().contains("config.json; supply --assets"));
+            let assets = root.join("external-assets");
+            fs::create_dir(&assets).unwrap();
+            options.assets = Some(assets.clone());
+            assets
+        };
+        let tokenizer = if generated {
+            fs::create_dir(assets.join("tokenizer")).unwrap();
+            assets.join("tokenizer")
+        } else {
+            assets.clone()
+        };
+        fs::write(
+            assets.join("config.json"),
+            b"{\"config_origin\":\"selected\"}",
+        )
+        .unwrap();
+        for &name in &REQUIRED_ASSETS[1..] {
+            fs::write(tokenizer.join(name), b"selected assets").unwrap();
+        }
+
+        let ngram_tensor = format!("{NGRAM_PREFIX}0.weight");
+        let source = HgnSource::open(root, &options).unwrap();
+        assert_eq!(source.config()["config_origin"], "selected");
+        assert_eq!(
+            source.asset_path("tokenizer.json").unwrap(),
+            tokenizer.join("tokenizer.json")
+        );
+        assert_eq!(source.read_f32(&ngram_tensor, 63, 1).unwrap(), [0.25]);
+        assert_eq!(
+            source.read_f32("model.visual.pos_embed.weight", 0, 1).unwrap(),
+            [2.5]
+        );
+        assert_eq!(
+            source.read_f32("mtp.fc_hidden.weight", 0, 1).unwrap(),
+            [3.75]
+        );
+        assert!(!source.input_paths().contains(&mtp));
+        assert!(!source.input_paths().contains(&dflash));
+
+        let explicit_mtp = SourceOptions {
+            mtp: Some(mtp),
+            ..options.clone()
+        };
+        let error = HgnSource::open(&model, &explicit_mtp).unwrap_err();
+        assert!(error.to_string().contains("duplicate HGN tensor across inputs"));
+
+        if ngram_name == "qwen4-35b-a3b-ngram.hgn" {
+            let other_ngram = root.join("qwen4-35b-a3b-ht4-ngram.hgn");
+            let mut table = vec![0x38; 128];
+            table.extend_from_slice(&0.5f32.to_le_bytes());
+            write_fixture(
+                &other_ngram,
+                &[tensor(NGRAM, 10, 0, &[1, 1, 128], table)],
+                false,
+            );
+            let error = HgnSource::open(root, &options).unwrap_err();
+            assert!(error.to_string().contains("multiple ngram sidecars; supply --ngram"));
+            options.ngram = Some(other_ngram);
+            let selected = HgnSource::open(root, &options).unwrap();
+            assert_eq!(selected.read_f32(&ngram_tensor, 63, 1).unwrap(), [0.5]);
+            fs::copy(&model, root.join("second-model.hgn")).unwrap();
+            let error = HgnSource::open(root, &options).unwrap_err();
+            assert!(error.to_string().contains("exactly one model"));
+            let explicit = HgnSource::open(&model, &options).unwrap();
+            assert_eq!(explicit.read_f32("lm_head.weight", 0, 1).unwrap(), [1.25]);
+        }
     }
 }
 

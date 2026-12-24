@@ -50,6 +50,9 @@
 namespace {
 constexpr int kStates = 65536;
 constexpr int kLength = 256;
+constexpr int kMinHtBits = 2;
+constexpr int kMaxHtBits = 5;
+constexpr bool is_ht_width(int bits) { return bits >= kMinHtBits && bits <= kMaxHtBits; }
 constexpr int kMaxBeam = 256;
 constexpr int kThreads = 256;
 // Tiles per launch. Blocks are persistent: the grid is bounded by co-resident
@@ -103,8 +106,7 @@ struct DeviceStorage {
 static_assert(sizeof(Path) == 8 && sizeof(Trace) == 4);
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 // One persistent allocation: 128 MiB arena plus codebook/I/O for kBatch tiles.
-// Per-slot layout uses 20*histories + 1024*beam bytes, all naturally aligned.
-// Slots: HT3 beam256: 315; HT3 beam128: 455; HT4 beam256: 390; HT4 beam128: 615.
+// Per-slot layout uses 28*histories + 1024*beam bytes, all naturally aligned.
 // Changing bits/beam only reinterprets this arena after the preceding sync.
 static_assert(sizeof(DeviceStorage) == kStates * 4 + size_t(kBatch) * kLength * 5
               + size_t(kBatch) * sizeof(TileStatus) + kWorkspaceBytes);
@@ -121,7 +123,7 @@ constexpr int kDecodeBlocks = 256;
 constexpr int kDecodeValues = kDecodeBlocks * 128 * 128;
 struct DecodeStorage {
     float codebook[kStates];
-    uint8_t payload[kDecodeValues]; // HT4 paired is the largest input: 1 B/value.
+    uint8_t payload[kDecodeValues]; // Paired HT5 reaches this limit before the output fills.
     uint16_t scales[kDecodeValues / 128];
     float su[kDecodeBlocks * 128];
     float sv[kDecodeBlocks * 128];
@@ -1196,9 +1198,8 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
                     Path best = {kMissing, uint16_t(history), __int_as_float(0x7f800000)};
                     unsigned best_order = 0xffffffffU;
                     bool best_tied = false;
-                    // HT3's first closing symbol constrains only its low bit;
-                    // its other two bits remain free. Subsequent symbols are
-                    // fully fixed, just as d += mask+1 in the CPU loop.
+                    // The first closing symbol can leave some high bits free
+                    // (HT3 and HT5); subsequent symbols are fully fixed.
                     // Initial: all histories of the group are parents with zero
                     // cost; the parent index is the history itself. Later:
                     // walk only this group's actual parents.
@@ -1267,10 +1268,11 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
             for (int other = 0; other < warps; ++other) available_total += shared.warp_sums[other];
             // No compaction: selection reads the expanded array directly and
             // skips unreached histories, which keeps ascending history order.
-            // Remove the old position map before overwriting active. Only
-            // touched entries need clearing, not all H entries every step.
-            if (!initial && thread < shared.count)
-                shared.head[shared.active[thread].state & (groups - 1)] = kMissing;
+            // Clear each touched group once before overwriting active; several
+            // parents can share one head.
+            if (!initial)
+                for (unsigned slot = thread; slot < group_ranks.total; slot += kThreads)
+                    shared.head[shared.ordered_groups[slot]] = kMissing;
             __syncthreads();
             const int available = int(available_total);
             if (available == 0) {
@@ -1399,7 +1401,8 @@ struct Context {
     bool codebook_valid = false;
     bool decode_codebook_valid = false;
     int multiprocessors = 0;
-    int resident_ht[3][2] = {}; // Co-resident blocks: [bits-2][standard codebook] for bits 2/3/4.
+    // Co-resident blocks: [bits - kMinHtBits][computed codebook].
+    int resident_ht[kMaxHtBits - kMinHtBits + 1][2] = {};
     bool standard_codebook_cached = false; // cached_codebook is the standard table.
 
     int initialize() {
@@ -1425,6 +1428,7 @@ struct Context {
             {reinterpret_cast<const void *>(encode_tiles<2, false>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<3, false>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<4, false>), kThreads},
+            {reinterpret_cast<const void *>(encode_tiles<5, false>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<2, true>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<3, true>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<4, true>), kThreads},
@@ -1432,6 +1436,7 @@ struct Context {
             {reinterpret_cast<const void *>(decode_row_axis<2>), kThreads},
             {reinterpret_cast<const void *>(decode_row_axis<3>), kThreads},
             {reinterpret_cast<const void *>(decode_row_axis<4>), kThreads},
+            {reinterpret_cast<const void *>(decode_row_axis<5>), kThreads},
             {reinterpret_cast<const void *>(decode_column_axis), kThreads},
             {reinterpret_cast<const void *>(i4r_forward_rows), kThreads},
             {reinterpret_cast<const void *>(i4r_forward_columns), kThreads},
@@ -1613,18 +1618,20 @@ int encode(Context &state, const float *tiles, const float *codebook,
     }
     auto &status = state.tile_status;
     const size_t total = size_t(count);
-    // A bit-identical standard table lets the kernel compute entries instead
-    // of loading them; any other table uses the uploaded copy.
-    const bool standard = state.standard_codebook_cached;
+    // HT5 (pk16) always uses the uploaded table. For the other widths only
+    // the bit-identical standard table can use the computed codebook.
+    const bool standard = bits != 5 && state.standard_codebook_cached;
     const void *kernel = bits == 2
         ? (standard ? reinterpret_cast<const void *>(encode_tiles<2, true>)
                     : reinterpret_cast<const void *>(encode_tiles<2, false>))
         : bits == 3
         ? (standard ? reinterpret_cast<const void *>(encode_tiles<3, true>)
                     : reinterpret_cast<const void *>(encode_tiles<3, false>))
-        : (standard ? reinterpret_cast<const void *>(encode_tiles<4, true>)
-                    : reinterpret_cast<const void *>(encode_tiles<4, false>));
-    int &resident = state.resident_ht[bits - 2][standard];
+        : bits == 4
+        ? (standard ? reinterpret_cast<const void *>(encode_tiles<4, true>)
+                    : reinterpret_cast<const void *>(encode_tiles<4, false>))
+        : reinterpret_cast<const void *>(encode_tiles<5, false>);
+    int &resident = state.resident_ht[bits - kMinHtBits][standard];
     if (resident == 0) {
         // Block state lives in shared memory; prefer the largest carveout so
         // shared capacity does not cap residency below the register limit.
@@ -1936,14 +1943,19 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
         }
     }
     const size_t full_cols = size_t(cols);
-    const size_t width_limit = full_cols < size_t(kDecodeBlocks * 128)
-        ? full_cols : size_t(kDecodeBlocks * 128);
-    const size_t band_limit = kDecodeBlocks / (width_limit / 128);
+    const size_t column_bytes = size_t(row_tiles) * size_t(32 * bits);
+    // Paired HT5 stages both projections: 20 KiB of input per 16K outputs.
+    const size_t payload_per_block = bits == 0 ? 128 * 128 / 2 : (128 / 16) * column_bytes;
+    const size_t payload_blocks = sizeof(storage->payload) / payload_per_block;
+    const size_t block_limit = payload_blocks < kDecodeBlocks ? payload_blocks : kDecodeBlocks;
+    const size_t width_limit = full_cols < block_limit * 128 ? full_cols : block_limit * 128;
+    const size_t band_limit = block_limit / (width_limit / 128);
     int per_band_su = bits != 0;
     const void *row_kernel = bits == 0 ? reinterpret_cast<const void *>(decode_row_axis<0>)
         : bits == 2 ? reinterpret_cast<const void *>(decode_row_axis<2>)
         : bits == 3 ? reinterpret_cast<const void *>(decode_row_axis<3>)
-        : reinterpret_cast<const void *>(decode_row_axis<4>);
+        : bits == 4 ? reinterpret_cast<const void *>(decode_row_axis<4>)
+        : reinterpret_cast<const void *>(decode_row_axis<5>);
     for (size_t band_base = 0; band_base < size_t(bands);) {
         const size_t remaining = size_t(bands) - band_base;
         const size_t batch_bands = remaining < band_limit ? remaining : band_limit;
@@ -1975,7 +1987,6 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
                     full_cols / 64, width / 64, rows, cudaMemcpyHostToDevice, state.stream);
                 if (error != cudaSuccess) return cuda_failure(error, "upload CUDA I4R scales");
             } else {
-                const size_t column_bytes = size_t(row_tiles) * size_t(32 * bits);
                 const size_t offset = (band_base * (full_cols / 16) + col_base / 16) * column_bytes;
                 error = cudaMemcpyAsync(storage->payload, bytes + offset,
                     batch_bands * (width / 16) * column_bytes, cudaMemcpyHostToDevice, state.stream);
@@ -2028,7 +2039,7 @@ extern "C" int ht_cuda_preflight() {
 extern "C" int ht_encode_bits_cuda(const float *tiles, const float *codebook,
                                    uint8_t *codes, int count, int beam, int bits) {
     last_error[0] = '\0';
-    if (bits != 2 && bits != 3 && bits != 4) return fail(-1, "CUDA HT bits must be 2, 3 or 4");
+    if (!is_ht_width(bits)) return fail(-1, "CUDA HT bits must be 2..5");
     if (beam < 1 || beam > kMaxBeam)
         return fail(-1, "CUDA HT beam must be 1..256; exact beam 0 and larger beams are CPU-only");
     if (count < 0) return fail(-1, "CUDA HT tile count must be nonnegative");
@@ -2054,7 +2065,7 @@ extern "C" int hgn_cuda_encode_ht(const float *const *sources, const float *su,
                                   const float *const *svs, int parts, const float *codebook,
                                   uint8_t *symbols, int bands, int cols, int beam, int bits) {
     last_error[0] = '\0';
-    if (bits != 2 && bits != 3 && bits != 4) return fail(-1, "CUDA HT bits must be 2, 3 or 4");
+    if (!is_ht_width(bits)) return fail(-1, "CUDA HT bits must be 2..5");
     if (beam < 1 || beam > kMaxBeam)
         return fail(-1, "CUDA HT beam must be 1..256; exact beam 0 and larger beams are CPU-only");
     if ((parts != 1 && parts != 2) || bands <= 0 || (parts == 2 && bands != 1) || cols <= 0 || cols % 128 != 0)
@@ -2163,7 +2174,7 @@ extern "C" int hgn_cuda_decode_ht(const uint8_t *bytes, const float *codebook,
                                  const float *su, const float *sv, float *out,
                                  int bands, int cols, int bits, int row_tiles, int tile_offset) {
     last_error[0] = '\0';
-    if (bits != 2 && bits != 3 && bits != 4) return fail(-1, "invalid HT verifier width");
+    if (!is_ht_width(bits)) return fail(-1, "invalid HT verifier width");
     if (!((row_tiles == 8 && tile_offset == 0)
           || (row_tiles == 16 && (tile_offset == 0 || tile_offset == 8))))
         return fail(-1, "invalid HT verifier tile geometry");

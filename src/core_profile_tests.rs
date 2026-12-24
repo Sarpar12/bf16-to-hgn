@@ -43,7 +43,7 @@ fn paired_stream_encode_and_independent_verify_cover_canonical_source_order() {
         .map(|index| (index % 29) as f32 / 32.0 + (index / (128 * cols)) as f32 / 8.0)
         .collect();
     let snapshot = expert_source(&directory.path().join("source"), &[2, 512, 128], &values);
-    for encoding in [Encoding::Ht, Encoding::Ht3] {
+    for encoding in [Encoding::Ht, Encoding::Ht3, Encoding::Ht5Pk16] {
         let logical = TensorPlan {
             name: "layers.1.mlp.experts.gate_up_proj.weight".into(),
             shape: vec![2, 512, 128],
@@ -388,6 +388,8 @@ fn conversion_work_slots_keep_cpu_hip_cuda_and_nonencoding_classes_distinct() {
         Encoding::Fp8G128,
         Encoding::Ht,
         Encoding::Ht3,
+        Encoding::Ht5Pk16,
+        Encoding::Q8S32,
         Encoding::I4r,
     ] {
         classes.push(WorkClass::encode(
@@ -397,7 +399,7 @@ fn conversion_work_slots_keep_cpu_hip_cuda_and_nonencoding_classes_distinct() {
         ));
     }
     for backend in [codec::HtBackend::Hip, codec::HtBackend::Cuda] {
-        for encoding in [Encoding::Ht, Encoding::Ht3] {
+        for encoding in [Encoding::Ht, Encoding::Ht3, Encoding::Ht5Pk16] {
             classes.push(WorkClass::encode(encoding, backend, codec::I4rBackend::Cpu, codec::Q4cpBackend::Cpu));
         }
     }
@@ -416,7 +418,7 @@ fn conversion_work_slots_keep_cpu_hip_cuda_and_nonencoding_classes_distinct() {
     for (index, &class) in classes.iter().enumerate() {
         estimate.add(class, index as u64 + 1).unwrap();
     }
-    assert_eq!(estimate.total(), 253);
+    assert_eq!(estimate.total(), 351);
     for (index, &class) in classes.iter().enumerate() {
         assert_eq!(
             estimate.planned_values(class),

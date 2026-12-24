@@ -310,7 +310,9 @@ pub fn matrix_fixture(parent: &Path, profile: OutputProfile) -> Result<(Snapshot
             },
             rotation: None,
         });
-        let encoding = if profile == OutputProfile::Ht43 && layer == 1 {
+        let encoding = if profile == OutputProfile::Ht5 {
+            Encoding::Ht5Pk16
+        } else if profile == OutputProfile::Ht43 && layer == 1 {
             Encoding::Ht3
         } else if profile == OutputProfile::Ht32 && layer == 1 {
             Encoding::Ht2
@@ -322,6 +324,12 @@ pub fn matrix_fixture(parent: &Path, profile: OutputProfile) -> Result<(Snapshot
         let mut weight = direct(&target, &input, &[128, 128], encoding);
         weight.rotation = Some(Rotation { su, sv });
         main.push(weight);
+    }
+    if profile == OutputProfile::Ht5 {
+        let name = "layers.0.self_attn.k_proj.weight";
+        let input = format!("model.language_model.{name}");
+        add_bf16(&mut tensors, &input, &[3, 64], false);
+        main.push(direct(name, &input, &[3, 64], Encoding::Q8S32));
     }
     let hyper = "model.language_model.layers.0.hyper_connection_mixer.weight";
     add_bf16(&mut tensors, hyper, &[4, 320], false);
@@ -351,7 +359,11 @@ pub fn matrix_fixture(parent: &Path, profile: OutputProfile) -> Result<(Snapshot
         "layers.0.linear_attn.A_log",
         log,
         &[4],
-        Encoding::F32,
+        if profile == OutputProfile::Ht5 {
+            Encoding::Bf16
+        } else {
+            Encoding::F32
+        },
     ));
     write_snapshot(&source, &tensors)?;
     main.sort_by(|a, b| a.name.cmp(&b.name));
@@ -364,6 +376,7 @@ pub fn matrix_fixture(parent: &Path, profile: OutputProfile) -> Result<(Snapshot
                 OutputProfile::Ht43 => "bf16-hgn-ht43-matrix-fixture",
                 OutputProfile::Ht4 => "bf16-hgn-ht4-matrix-fixture",
                 OutputProfile::Ht32 => "bf16-hgn-ht32-matrix-fixture",
+                OutputProfile::Ht5 => "bf16-hgn-ht5-matrix-fixture",
             }
             .into(),
             tensors: main,

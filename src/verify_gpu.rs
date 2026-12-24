@@ -191,7 +191,7 @@ pub fn decode_i4r(
     }
 }
 
-/// Decode independent HT3/HT4 verification bands, including paired gate/up.
+/// Decode independent HT bands of widths 2 through 5, including paired gate/up.
 /// `su` contains `cols` entries per band, `sv` contains `rows` entries, and
 /// `bytes` includes both projections when `row_tiles == 16`. Only tile offsets
 /// 0 (ordinary/gate) and 8 (paired up) are legal. The supplied 65536-value
@@ -213,7 +213,7 @@ pub fn decode_ht(
         backend.is_gpu(),
         "CPU backend cannot use GPU-only HT decode"
     );
-    ensure!(bits == 3 || bits == 4, "invalid HT verifier width");
+    ensure!((2..=5).contains(&bits), "invalid HT verifier width");
     ensure!(
         (row_tiles == 8 && tile_offset == 0) || (row_tiles == 16 && matches!(tile_offset, 0 | 8)),
         "invalid HT verifier tile geometry"
@@ -522,8 +522,8 @@ mod tests {
             let sv = vec![1.0; 128];
             let mut codebook = vec![0.0; 65536];
             for (bits, tiles, offset, error) in [
-                (2, 8, 0, "verifier width"),
-                (5, 8, 0, "verifier width"),
+                (1, 8, 0, "verifier width"),
+                (6, 8, 0, "verifier width"),
                 (4, 8, 8, "tile geometry"),
                 (4, 16, 1, "tile geometry"),
                 (4, 24, 0, "tile geometry"),
