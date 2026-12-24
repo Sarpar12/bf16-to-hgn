@@ -881,7 +881,7 @@ __device__ __forceinline__ unsigned cost_key(float cost) {
 template<int Bits, int Cached>
 __device__ __forceinline__ void select_set(const Path *candidates, int size, int count,
                                            BlockState<Bits> &shared, Trace *trace, bool record,
-                                           const unsigned (&keys)[kCachedKeys]) {
+                                           const unsigned (&keys)[kCachedKeys], bool keep_all = false) {
     constexpr int symbols = 1 << Bits;
     constexpr int warps = kThreads / 32;
     const int thread = int(threadIdx.x);
@@ -925,10 +925,10 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
     __syncthreads();
     // Equal costs need no histogram. The invalid marker has its sign bit
     // set, so it cannot match even the shortest valid prefix.
-    int shift = 32 - __clz(shared.cost_or ^ shared.cost_and);
+    int shift = keep_all ? 31 : 32 - __clz(shared.cost_or ^ shared.cost_and);
     unsigned high = shared.cost_or >> shift;
     unsigned rank = unsigned(count - 1);
-    while (shift > 0) {
+    while (!keep_all && shift > 0) {
         const int width = shift < 8 ? shift : 8;
         shift -= width;
         const unsigned mask = (1U << width) - 1U;
@@ -997,7 +997,15 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
         if (prefix < high || (prefix == high && earlier_equal < quota)) {
             const unsigned target = (prior & 0xffffU) + __popc(lower & earlier_lanes)
                 + min(earlier_equal, quota);
-            const Path candidate = candidates[segment_begin + index * warpSize + lane];
+            const int position = segment_begin + index * warpSize + lane;
+            Path candidate;
+            if (Bits == 5 && !record) {
+                // Dense HT5 positions are histories. No parent is needed to
+                // choose the boundary, so use the cached cost directly.
+                candidate = {0, uint16_t(position), __uint_as_float(load(index))};
+            } else {
+                candidate = candidates[position];
+            }
             shared.active[target] = candidate;
             if (record) trace[target] = {candidate.parent, uint16_t(candidate.state & (symbols - 1))};
         }
@@ -1249,7 +1257,9 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
                     // Replay compares only (cost, state), not parent. HT5
                     // can replace parents now, preserving the last step's
                     // keys in the same plane until replay has finished.
-                    if constexpr (Bits == 5) current[position].parent = best.parent;
+                    if constexpr (Bits == 5) {
+                        if (pass == 1) current[position].parent = best.parent;
+                    }
                     else current[position] = best;
                     finite += finite_cost(best.cost);
                     tied |= best_tied && finite_cost(best.cost);
@@ -1268,11 +1278,14 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
                                   previous_available, shared.count, shared);
             }
             if constexpr (Bits == 5) {
+                // Save only the final first-pass keys for boundary replay.
+                if (pass == 1 || t == kLength - 1) {
                 #pragma unroll
                 for (int round = 0; round < kCachedKeys; ++round) {
                     const int position = segment_begin + lane + round * warpSize;
-                    current[position].state = uint16_t(position);
+                    if (pass == 0) current[position] = {0, uint16_t(position), 0.f};
                     current[position].cost = __uint_as_float(keys[round]);
+                }
                 }
             }
 #if __CUDA_ARCH__ >= 800
@@ -1303,7 +1316,10 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
             }
             const int count = width < available ? width : available;
             Trace *trace = workspace.trace + t * width;
-            if (count < available) {
+            if (Bits == 5 && pass == 0) {
+                select_set<Bits, kCachedKeys>(current, expanded_count, count, shared, trace,
+                                              false, keys, count == available);
+            } else if (count < available) {
                 // All HT5 steps fit, as do steady-state HT2–4 beams <=128.
                 if (expanded_count <= kCachedKeys * kThreads)
                     select_set<Bits, kCachedKeys>(current, expanded_count, count, shared, trace, pass == 1, keys);
