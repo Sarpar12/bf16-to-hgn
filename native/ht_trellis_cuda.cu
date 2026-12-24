@@ -101,6 +101,7 @@ struct DeviceStorage {
     float tiles[kBatch * kLength];
     uint8_t codes[kBatch * kLength];
     TileStatus status[kBatch];
+    unsigned next_tile;
     alignas(Path) uint8_t workspace[kWorkspaceBytes];
 };
 static_assert(sizeof(Path) == 8 && sizeof(Trace) == 4);
@@ -109,7 +110,7 @@ static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 // Per-slot layout uses 28*histories + 1024*beam bytes, all naturally aligned.
 // Changing bits/beam only reinterprets this arena after the preceding sync.
 static_assert(sizeof(DeviceStorage) == kStates * 4 + size_t(kBatch) * kLength * 5
-              + size_t(kBatch) * sizeof(TileStatus) + kWorkspaceBytes);
+              + size_t(kBatch) * sizeof(TileStatus) + sizeof(unsigned) + kWorkspaceBytes);
 static_assert(kWorkspaceBytes / tile_workspace_bytes(3, kMaxBeam) >= 256);
 // HT2 histories are larger (65536>>2); still need at least one concurrent tile slot.
 static_assert(kWorkspaceBytes / tile_workspace_bytes(2, kMaxBeam) >= 1);
@@ -575,6 +576,7 @@ template<int Bits> struct BlockState {
         Path survivors[kMaxBeam];
     };
     uint16_t exact_rank[kMaxBeam];
+    unsigned tile;
     unsigned cost_or;
     unsigned cost_and;
     int digit;
@@ -1421,18 +1423,25 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
     }
 }
 
-// Persistent grid: launch only as many blocks as are co-resident (and have
-// workspace slots); each strides over the batch. Every tile still runs the
-// identical search, so this changes scheduling, never encoded bytes. It
-// removes the partially filled second wave of a one-block-per-tile launch.
-// Four blocks per SM (<= 64 registers) measured fastest on the RTX 4090
-// Laptop for HT3 and HT4 at beam 128; fewer registers spill into latency.
+// Persistent blocks own workspace slots. HT5 claims another tile as soon
+// as one finishes, so costly tie replays cannot stall a whole static stripe.
+// The first wave needs no atomics. Tile indices still determine all outputs.
 template<int Bits, bool Standard>
-__global__ __launch_bounds__(kThreads, 4) void encode_tiles(DeviceStorage *storage, const float *tiles, int width, int count) {
+__global__ __launch_bounds__(kThreads, 4) void encode_tiles(
+    DeviceStorage *storage, const float *tiles, int width, int count) {
     __shared__ BlockState<Bits> shared;
-    for (int tile = int(blockIdx.x); tile < count; tile += int(gridDim.x)) {
+    int tile = int(blockIdx.x);
+    while (tile < count) {
         encode_tile<Bits, Standard>(storage, tiles, width, tile, int(blockIdx.x), shared);
-        __syncthreads();
+        if constexpr (Bits == 5) {
+            if (count <= int(gridDim.x)) return;
+            if (threadIdx.x == 0) shared.tile = gridDim.x + atomicAdd(&storage->next_tile, 1U);
+            __syncthreads();
+            tile = int(shared.tile);
+        } else {
+            tile += int(gridDim.x);
+            __syncthreads();
+        }
     }
 }
 
@@ -1733,6 +1742,10 @@ int encode(Context &state, const float *tiles, const float *codebook,
         const float *batch_tiles = device_tiles ? tiles + base * kLength : state.storage->tiles;
         void *arguments[] = {&state.storage, &batch_tiles, &beam, &batch};
         cudaError_t error = cudaSuccess;
+        if (bits == 5 && grid < unsigned(batch)) {
+            error = cudaMemsetAsync(&state.storage->next_tile, 0, sizeof(unsigned), state.stream);
+            if (error != cudaSuccess) return cuda_failure(error, "reset CUDA HT5 tile queue");
+        }
         if (!device_tiles) {
             error = cudaMemcpyAsync(state.storage->tiles, tiles + base * kLength,
                                     elements * sizeof(float), cudaMemcpyHostToDevice, state.stream);
