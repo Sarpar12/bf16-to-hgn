@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -1681,8 +1682,47 @@ struct PairPipeline {
     }
 };
 
+// Reserve the original single-stream path (including the converter's 8M
+// rotated values) before admitting optional buffers. Count both rotation
+// lanes even on the first request: they can grow concurrently.
+struct VramBudget {
+    static constexpr size_t MiB = 1024 * 1024;
+    static constexpr size_t base = sizeof(DeviceStorage) + sizeof(I4rStorage)
+        + sizeof(Q4Storage) + sizeof(DecodeStorage) + (size_t(1) << 23) * sizeof(float);
+    size_t bytes = 0;
+
+    bool configure(const char *setting, size_t free_bytes, size_t total_bytes) {
+        size_t limit = 1024;
+        if (setting) {
+            if (!*setting) return false;
+            limit = 0;
+            for (; *setting; ++setting) {
+                if (*setting < '0' || *setting > '9') return false;
+                const size_t digit = size_t(*setting - '0');
+                if (limit > (std::numeric_limits<size_t>::max() / MiB - digit) / 10) return false;
+                limit = limit * 10 + digit;
+            }
+        }
+        const size_t reserve = total_bytes / 10 > 256 * MiB ? total_bytes / 10 : 256 * MiB;
+        const size_t available = free_bytes > reserve ? free_bytes - reserve : 0;
+        bytes = available < limit * MiB ? available : limit * MiB;
+        return true;
+    }
+
+    bool paired_decode() const { return bytes >= base + sizeof(DecodeStorage); }
+
+    bool paired_rotation(size_t values) const {
+        constexpr size_t fixed = base + sizeof(DecodeStorage) + 2 * sizeof(I4rStorage);
+        return bytes >= fixed && values <= (bytes - fixed) / (2 * sizeof(float));
+    }
+};
+
+// Internal only: optional allocation failed before any work was submitted.
+constexpr int kUseSerialRotation = 1;
+
 struct Context {
     std::mutex mutex;
+    VramBudget budget;
     cudaStream_t stream = nullptr;
     DeviceStorage *storage = nullptr;
     DecodeStorage *decode_storage = nullptr;
@@ -1761,6 +1801,13 @@ struct Context {
                 || attributes.sharedSizeBytes > properties.sharedMemPerBlock)
                 return fail(-2, "compiled CUDA kernel exceeds device 0's thread/shared-memory limits");
         }
+        // Device 0 is selected here. Sample once per stream, not in the
+        // hot loop, where querying free memory can stall concurrent work.
+        size_t free_bytes = 0, total_bytes = 0;
+        error = cudaMemGetInfo(&free_bytes, &total_bytes);
+        if (error != cudaSuccess) return cuda_failure(error, "query CUDA memory budget");
+        if (!budget.configure(std::getenv("HGN_CUDA_VRAM_MIB"), free_bytes, total_bytes))
+            return fail(-1, "HGN_CUDA_VRAM_MIB must be a nonnegative integer in MiB");
         int least_priority = 0;
         int greatest_priority = 0;
         error = cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority);
@@ -1790,11 +1837,15 @@ struct Context {
         return 0;
     }
 
-    int ensure_i4r_encoder() {
+    int ensure_i4r_encoder(bool optional = false) {
         if (i4r_storage) return 0;
         const cudaError_t error = cudaMalloc(reinterpret_cast<void **>(&i4r_storage), sizeof(I4rStorage));
         if (error != cudaSuccess) {
             i4r_storage = nullptr;
+            if (optional && error == cudaErrorMemoryAllocation) {
+                budget.bytes = 0; // Do not retry this allocation on every expert.
+                return kUseSerialRotation;
+            }
             return cuda_failure(error, "allocate bounded 52,756,488-byte CUDA I4R workspace");
         }
         return 0;
@@ -2166,10 +2217,12 @@ constexpr int kHtRotationOverflow = -6;
 int encode_ht_rows(Context &state, const float *const *sources, const float *su,
                    const float *const *svs, int parts, const float *codebook, uint8_t *symbols,
                    int bands, int cols, int beam, int bits) {
-    const int allocation = state.ensure_i4r_encoder();
-    if (allocation != 0) return allocation;
+    const bool optional = &state != &context();
     const size_t full_cols = size_t(cols);
     const size_t values = size_t(parts) * size_t(bands) * 128 * full_cols;
+    if (optional && !state.budget.paired_rotation(values)) return kUseSerialRotation;
+    const int allocation = state.ensure_i4r_encoder(optional);
+    if (allocation != 0) return allocation;
     if (state.ht_tiles_capacity < values) {
         if (state.ht_tiles) {
             const cudaError_t error = cudaStreamSynchronize(state.stream);
@@ -2181,6 +2234,13 @@ int encode_ht_rows(Context &state, const float *const *sources, const float *su,
         const cudaError_t error = cudaMalloc(reinterpret_cast<void **>(&state.ht_tiles), values * sizeof(float));
         if (error != cudaSuccess) {
             state.ht_tiles = nullptr;
+            if (optional && error == cudaErrorMemoryAllocation) {
+                state.budget.bytes = 0;
+                const cudaError_t released = cudaFree(state.i4r_storage);
+                if (released != cudaSuccess) return cuda_failure(released, "release optional rotation scratch");
+                state.i4r_storage = nullptr;
+                return kUseSerialRotation;
+            }
             return cuda_failure(error, "allocate CUDA HT rotated tiles");
         }
         state.ht_tiles_capacity = values;
@@ -2352,7 +2412,7 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
         : bits == 3 ? reinterpret_cast<const void *>(decode_row_axis<3>)
         : bits == 4 ? reinterpret_cast<const void *>(decode_row_axis<4>)
         : reinterpret_cast<const void *>(decode_row_axis<5>);
-    if (tile_offset < 0 && bands > 1 && full_cols <= width_limit) {
+    if (tile_offset < 0 && bands > 1 && full_cols <= width_limit && state.budget.paired_decode()) {
         const int setup = state.pairs.ensure();
         if (setup) return setup;
         if (state.pairs.extra)
@@ -2480,7 +2540,10 @@ extern "C" int hgn_cuda_encode_ht(const float *const *sources, const float *su,
         // tiles. Always lock lane -> main, never reverse the order.
         static Context rotations[2];
         static std::atomic<unsigned> next{0};
-        return with_context(run, rotations[next.fetch_add(1, std::memory_order_relaxed) % 2]);
+        return with_context([&](Context &lane) {
+            const int result = run(lane);
+            return result == kUseSerialRotation ? with_context(run) : result;
+        }, rotations[next.fetch_add(1, std::memory_order_relaxed) % 2]);
     }
     return with_context(run);
 }

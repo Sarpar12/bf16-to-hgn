@@ -23,4 +23,4 @@ Start with HT4/HT5 CUDA verification. Measure end-to-end throughput, transfer vo
 - [x] **Overlap verification with transfers and CPU checks.** Try two buffers, pinned host staging, CUDA streams, and completion events. Test a third buffer only if the GPU still waits for work.
 - [x] **Keep reusable rotation vectors on device.** Reuse unchanged vectors across batches without carrying stale scales across experts or tensors.
 - [x] **Pipeline quantization on device.** Build on existing CPU read-ahead by staging and rotating the next batch while the current batch runs trellis search. Keep output writes ordered.
-- [ ] **Tune an adaptive VRAM budget.** Compare current allocations with 1 GiB and 2 GiB budgets on a 24 GiB L4. Leave headroom for other workloads and retain a low-memory path.
+- [x] **Tune an adaptive VRAM budget.** Compare current allocations with 1 GiB and 2 GiB budgets on a 24 GiB L4. Leave headroom for other workloads and retain a low-memory path.

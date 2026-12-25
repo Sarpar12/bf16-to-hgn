@@ -236,6 +236,10 @@ The [CUDA implementation](native/ht_trellis_cuda.cu) uses a persistent tile grid
 
 CUDA HT5 batches up to four gate/up pairs per call, so a `[1024,2048]` expert takes one call instead of four. During Convert passes two workers can upload and rotate the next batch on a separate CUDA stream while the current batch runs trellis search. The CPU reads, hashes and writes in source order, with at most two batches of gate/up inputs live. Down and dense matrices can also batch multiple 128-row bands within one expert, under the host value cap. Reducing the beam to 64 is a quality/speed experiment, not a byte-compatible optimization. Do not infer L4 throughput from CPU or HIP parity.
 
+`HGN_CUDA_VRAM_MIB` controls admission of optional CUDA buffers. The default is `1024`; set `0` for single-stream workspaces, or `2048` to test a larger ceiling. At stream initialization the converter discounts 10% of total VRAM (at least 256 MiB) from free space and uses the smaller of the remaining space and this ceiling. It budgets for all base workspaces before admitting a second verifier buffer or two rotation lanes. Required allocations, CUDA runtime memory and pinned host RAM are not subject to a hard limit.
+
+On a 24 GiB L4, compare `0`, `1024` and `2048` in separate runs with the same input, beam and backend. Record Convert and verification rates separately, peak VRAM and host memory, and compare payload hashes and verification totals. The ceiling is not preallocated: ordinary four-pair batches fit under both nonzero settings, so raising it alone need not change throughput.
+
 ### Targeted checks
 
 ```sh
