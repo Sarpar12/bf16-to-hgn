@@ -470,6 +470,11 @@ impl<'a> SourceCoverage<'a> {
     }
 }
 
+enum PairedBatch {
+    Payload(Vec<u8>),
+    Decoded(Vec<f32>),
+}
+
 struct PayloadVerifier<'a> {
     snapshot: &'a dyn TensorSource,
     options: &'a Options,
@@ -753,26 +758,41 @@ impl PayloadVerifier<'_> {
         let mut totals = ErrorTotals::default();
         let mut hash = Sha256::new();
         let mut consumed = 0u64;
-        let mut offset = 0u64;
-        for expert in 0..experts {
-            pending_up.clear();
-            for band in 0..projection_rows / 128 {
-                let bytes = reader.read_at(index, offset, paired_bytes)?;
-                offset = offset
-                    .checked_add(paired_bytes as u64)
-                    .context("paired verification offset overflow")?;
-                let gate_row = expert * expert_rows + band * 128;
-                let paired = if self.decode_backend == DecodeBackend::Cuda {
-                    let (su, gate) = verification_rotation_slice(tensor, &self.rotations, gate_row, 128)?;
-                    let (_, up) = verification_rotation_slice(tensor, &self.rotations, gate_row + projection_rows, 128)?;
-                    Some(verify_gpu::decode_cuda_pairs(
-                        &bytes, bits, su, &[gate, up].concat(), verification_codebook(tensor.encoding)?,
-                    )?)
-                } else {
-                    None
-                };
+        let per_expert = projection_rows / BLOCK_ROWS;
+        let pairs = experts.checked_mul(per_expert).context("paired HT count overflow")?;
+        // Limit decoded host values, not experts: thin experts share a call
+        // while a very wide pair can still be split by the native decoder.
+        let cuda = self.decode_backend == DecodeBackend::Cuda;
+        let limit = if cuda { ((1usize << 23) / cols / 256).max(1) } else { 1 };
+        let rotations = &self.rotations;
+        let gate_row = |pair: usize| pair / per_expert * expert_rows + pair % per_expert * BLOCK_ROWS;
+        let batches = (0..pairs).step_by(limit).map(|start| -> Result<_> {
+            let count = limit.min(pairs - start);
+            let offset = start.checked_mul(paired_bytes).context("paired verification offset overflow")?;
+            let len = count.checked_mul(paired_bytes).context("paired verification size overflow")?;
+            let bytes = reader.read_at(index, offset as u64, len)?;
+            let batch = if cuda {
+                let (su, _) = verification_rotation_slice(tensor, rotations, gate_row(start), BLOCK_ROWS)?;
+                let mut sv = Vec::with_capacity(count * 256);
+                for pair in start..start + count {
+                    for row in [gate_row(pair), gate_row(pair) + projection_rows] {
+                        let (_, scales) = verification_rotation_slice(tensor, rotations, row, BLOCK_ROWS)?;
+                        sv.extend_from_slice(scales);
+                    }
+                }
+                PairedBatch::Decoded(verify_gpu::decode_cuda_pairs(
+                    &bytes, bits, su, &sv, verification_codebook(tensor.encoding)?,
+                )?)
+            } else {
+                PairedBatch::Payload(bytes)
+            };
+            Ok((start, count, batch))
+        });
+        for batch in batches {
+            let (start, count, batch) = batch?;
+            for pair in start..start + count {
                 for is_up in [false, true] {
-                    let row = gate_row + if is_up { projection_rows } else { 0 };
+                    let row = gate_row(pair) + if is_up { projection_rows } else { 0 };
                     if self.stage.is_enabled() {
                         tensor_progress::rows(
                             self.stage,
@@ -799,15 +819,19 @@ impl PayloadVerifier<'_> {
                     consumed = consumed
                         .checked_add(raw.len() as u64)
                         .context("source coverage overflow")?;
-                    if let Some(decoded) = &paired {
-                        let start = usize::from(is_up) * 128 * cols;
-                        accumulate_errors(&mut totals, &source, &decoded[start..start + 128 * cols])?;
-                    } else {
-                        let (su, sv) = verification_rotation_slice(tensor, &self.rotations, row, 128)?;
-                        let decoded = decode_ht_for_verification(
-                            self.decode_backend, tensor.encoding, &bytes, bits, cols, Some(is_up), su, sv,
-                        )?;
-                        accumulate_errors(&mut totals, &source, &decoded)?;
+                    match &batch {
+                        PairedBatch::Decoded(decoded) => {
+                            let plane = (pair - start) * 2 + usize::from(is_up);
+                            let first = plane * BLOCK_ROWS * cols;
+                            accumulate_errors(&mut totals, &source, &decoded[first..first + BLOCK_ROWS * cols])?;
+                        }
+                        PairedBatch::Payload(bytes) => {
+                            let (su, sv) = verification_rotation_slice(tensor, rotations, row, BLOCK_ROWS)?;
+                            let decoded = decode_ht_for_verification(
+                                self.decode_backend, tensor.encoding, bytes, bits, cols, Some(is_up), su, sv,
+                            )?;
+                            accumulate_errors(&mut totals, &source, &decoded)?;
+                        }
                     }
                     if self.stage.is_enabled() {
                         tensor_progress::rows(
@@ -823,8 +847,13 @@ impl PayloadVerifier<'_> {
                     }
                     self.stage.advance((128 * cols) as u64);
                 }
+                // Batches may straddle an expert or end inside one. The hash
+                // always covers all gate rows before the matching up rows.
+                if (pair + 1) % per_expert == 0 {
+                    hash.update(&pending_up);
+                    pending_up.clear();
+                }
             }
-            hash.update(&pending_up);
         }
         self.sources.record(info, hash, consumed)?;
         Ok(totals)
