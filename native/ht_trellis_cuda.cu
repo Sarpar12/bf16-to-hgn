@@ -938,7 +938,8 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
     unsigned high = shared.cost_or >> shift;
     unsigned rank = unsigned(count - 1);
     int plane = 0;
-    while (!keep_all && shift > 0) {
+    bool full_bin = keep_all;
+    while (!full_bin && shift > 0) {
         const int width = shift < 8 ? shift : 8;
         shift -= width;
         const unsigned mask = (1U << width) - 1U;
@@ -978,7 +979,7 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
         high = (high << width) | unsigned(shared.digit);
         rank = unsigned(shared.rank);
         // The next accumulation barrier precedes any new digit/rank writes.
-        if (shared.stop) break;
+        full_bin = shared.stop;
     }
 
     // Packed counts: strictly lower prefixes in the low half, equal in the
@@ -988,7 +989,8 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
     #pragma unroll
     for (int index = 0; index < rounds; ++index) {
         const unsigned prefix = load(index) >> shift;
-        counts += unsigned(prefix < high) | (unsigned(prefix == high) << 16);
+        counts += full_bin ? unsigned(prefix <= high)
+                           : unsigned(prefix < high) | (unsigned(prefix == high) << 16);
     }
 #if __CUDA_ARCH__ >= 800
     counts = __reduce_add_sync(0xffffffffU, counts);
@@ -1004,12 +1006,23 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
     #pragma unroll
     for (int index = 0; index < rounds; ++index) {
         const unsigned prefix = load(index) >> shift;
-        const unsigned lower = __ballot_sync(0xffffffffU, prefix < high);
-        const unsigned equal = __ballot_sync(0xffffffffU, prefix == high);
-        const unsigned earlier_equal = (prior >> 16) + __popc(equal & earlier_lanes);
-        if (prefix < high || (prefix == high && earlier_equal < quota)) {
-            const unsigned target = (prior & 0xffffU) + __popc(lower & earlier_lanes)
-                + min(earlier_equal, quota);
+        // Only a partially selected cost needs two ranks. The common case
+        // takes the entire cutoff bin and compacts a single ballot.
+        bool keep = prefix <= high;
+        unsigned target;
+        if (full_bin) {
+            const unsigned kept = __ballot_sync(0xffffffffU, keep);
+            target = prior + __popc(kept & earlier_lanes);
+            prior += __popc(kept);
+        } else {
+            const unsigned lower = __ballot_sync(0xffffffffU, prefix < high);
+            const unsigned equal = __ballot_sync(0xffffffffU, prefix == high);
+            const unsigned earlier_equal = (prior >> 16) + __popc(equal & earlier_lanes);
+            keep = prefix < high || (prefix == high && earlier_equal < quota);
+            target = (prior & 0xffffU) + __popc(lower & earlier_lanes) + min(earlier_equal, quota);
+            prior += __popc(lower) | (__popc(equal) << 16);
+        }
+        if (keep) {
             const int position = segment_begin + index * warpSize + lane;
             if constexpr (Bits == 5) {
                 // Position is history. Pass zero needs no parent plane, and
@@ -1024,7 +1037,6 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
                 if (record) trace[target] = {candidate.parent, uint16_t(candidate.state & (symbols - 1))};
             }
         }
-        prior += __popc(lower) | (__popc(equal) << 16);
     }
     __syncthreads();
 }
