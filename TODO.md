@@ -7,7 +7,7 @@ Proposals only, in suggested trial order. Measure each change independently on t
 Focus on `layers.0.mlp.experts.gate_up_proj.weight` during **Convert passes**, not Prepare rotations. The reported baseline is about 9.2 million values/s at beam 128. Treat 12 million values/s as a target, not a prediction.
 
 - [ ] **Simplify full-bin selection.** When the cutoff bin is selected in full, use one keep mask instead of tracking separate lower and equal ranks. Retain the exact tie path for partial bins.
-- [ ] **Reduce histogram bank conflicts.** Profile the eight-bin-per-lane scan and compare padded or reordered bins against the current layout.
+- [x] **Reduce histogram bank conflicts.** Profile the eight-bin-per-lane scan and compare padded or reordered bins against the current layout.
 - [ ] **Replace parent lists with bitmaps.** Try one 32-bit mask per HT5 group. Preserve original parent order for equal-cost decisions.
 - [ ] **Reconstruct previous candidates on demand.** Compare the cost of saving prior candidates every step with rebuilding them only when a surviving tie needs exact replay.
 - [ ] **Finish small radix selections in one warp.** Measure whether fewer block-wide barriers offset the cost of gathering the remaining candidates.

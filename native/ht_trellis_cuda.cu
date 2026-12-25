@@ -886,6 +886,12 @@ __device__ __forceinline__ unsigned cost_key(float cost) {
     return finite_cost(cost) ? __float_as_uint(cost) & 0x7fffffffU : ~0U;
 }
 
+// Warp zero scans eight adjacent logical bins per lane. Fold the lane
+// into the bank index so each of its eight loads visits 32 distinct banks.
+__host__ __device__ constexpr unsigned histogram_slot(unsigned bin) {
+    return bin ^ (bin >> 3);
+}
+
 template<int Bits, int Cached>
 __device__ __forceinline__ void select_set(const Path *candidates, int size, int count,
                                            BlockState<Bits> &shared, Trace *trace, bool record,
@@ -952,19 +958,19 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
         for (int index = 0; index < rounds; ++index) {
             const unsigned value = load(index);
             if ((value >> (shift + width)) == high)
-                atomicAdd(&histogram[(value >> shift) & mask], 1U);
+                atomicAdd(&histogram[histogram_slot((value >> shift) & mask)], 1U);
         }
         __syncthreads();
         if (thread < warpSize) {
             // Eight bins per lane in ascending order; find the bin holding rank.
             unsigned local = 0;
-            for (int bin = lane * 8; bin < lane * 8 + 8; ++bin) local += histogram[bin];
+            for (int bin = lane * 8; bin < lane * 8 + 8; ++bin) local += histogram[histogram_slot(bin)];
             const unsigned inclusive = warp_inclusive_sum(local);
             const unsigned exclusive = inclusive - local;
             if (rank >= exclusive && rank < inclusive) {
                 unsigned before_bin = exclusive;
                 for (int bin = lane * 8; bin < lane * 8 + 8; ++bin) {
-                    const unsigned here = histogram[bin];
+                    const unsigned here = histogram[histogram_slot(bin)];
                     if (rank < before_bin + here) {
                         shared.digit = bin;
                         shared.rank = int(rank - before_bin);
