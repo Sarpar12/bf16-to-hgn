@@ -38,15 +38,15 @@ fn tensor_source(root: &Path, name: &str, shape: &[u64], input: &[f32]) -> Snaps
 #[test]
 fn paired_stream_encode_and_independent_verify_cover_canonical_source_order() {
     let directory = tempfile::tempdir().unwrap();
-    let (experts, expert_rows, cols) = (2, 512, 128);
+    let (experts, expert_rows, cols) = (3, 512, 128);
     let values: Vec<f32> = (0..experts * expert_rows * cols)
         .map(|index| (index % 29) as f32 / 32.0 + (index / (128 * cols)) as f32 / 8.0)
         .collect();
-    let snapshot = expert_source(&directory.path().join("source"), &[2, 512, 128], &values);
-    for encoding in [Encoding::Ht, Encoding::Ht3] {
+    let snapshot = expert_source(&directory.path().join("source"), &[3, 512, 128], &values);
+    for encoding in [Encoding::Ht, Encoding::Ht3, Encoding::Ht5Pk16] {
         let logical = TensorPlan {
             name: "layers.1.mlp.experts.gate_up_proj.weight".into(),
-            shape: vec![2, 512, 128],
+            shape: vec![3, 512, 128],
             encoding,
             origin: Origin::Tensor {
                 name: "expert".into(),
@@ -101,6 +101,27 @@ fn paired_stream_encode_and_independent_verify_cover_canonical_source_order() {
         .unwrap();
         assert_eq!(hash, snapshot.hash_tensor("expert").unwrap());
         writer.finish().unwrap();
+        if encoding == Encoding::Ht5Pk16 {
+            // Exercise the same bounded producer/consumer path without a
+            // device. Three experts exercise lane reuse and a partial final wave.
+            let piped_path = directory.path().join("pipelined.hgn");
+            let mut piped = Writer::create(&piped_path, &plan).unwrap();
+            let piped_hash = encode_gate_up(
+                &snapshot,
+                &snapshot.tensors["expert"],
+                &logical,
+                0,
+                &mut piped,
+                &vectors,
+                &options,
+                &Progress::disabled().stage("fixture", 0, Unit::Values),
+                4,
+            )
+            .unwrap();
+            piped.finish().unwrap();
+            assert_eq!(piped_hash, hash);
+            assert_eq!(fs::read(piped_path).unwrap(), fs::read(&path).unwrap());
+        }
         let mut reader = container::Reader::open(&path).unwrap();
         let tile_bytes = 32 * encoding.ht_bits().unwrap();
         let pair_bytes = 256 * cols * encoding.ht_bits().unwrap() / 8;
@@ -388,6 +409,8 @@ fn conversion_work_slots_keep_cpu_hip_cuda_and_nonencoding_classes_distinct() {
         Encoding::Fp8G128,
         Encoding::Ht,
         Encoding::Ht3,
+        Encoding::Ht5Pk16,
+        Encoding::Q8S32,
         Encoding::I4r,
     ] {
         classes.push(WorkClass::encode(
@@ -397,7 +420,7 @@ fn conversion_work_slots_keep_cpu_hip_cuda_and_nonencoding_classes_distinct() {
         ));
     }
     for backend in [codec::HtBackend::Hip, codec::HtBackend::Cuda] {
-        for encoding in [Encoding::Ht, Encoding::Ht3] {
+        for encoding in [Encoding::Ht, Encoding::Ht3, Encoding::Ht5Pk16] {
             classes.push(WorkClass::encode(encoding, backend, codec::I4rBackend::Cpu, codec::Q4cpBackend::Cpu));
         }
     }
@@ -416,7 +439,7 @@ fn conversion_work_slots_keep_cpu_hip_cuda_and_nonencoding_classes_distinct() {
     for (index, &class) in classes.iter().enumerate() {
         estimate.add(class, index as u64 + 1).unwrap();
     }
-    assert_eq!(estimate.total(), 253);
+    assert_eq!(estimate.total(), 351);
     for (index, &class) in classes.iter().enumerate() {
         assert_eq!(
             estimate.planned_values(class),

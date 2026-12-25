@@ -30,6 +30,16 @@ const WINDOW_BYTES: usize = 8 * 1024 * 1024;
 const MAX_COLUMNS: u64 = 16384;
 const NGRAM: &str = "layers.1.ple.ngram_embedding.weight";
 const NGRAM_PREFIX: &str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_";
+const FLASH_NGRAM: &[&str] = &["qwen38-flash-next-ngram.hgn"];
+const FLASH_VISION: &[&str] = &["qwen38-flash-next-vision.hgn"];
+const FLASH_MTP: &[&str] = &["qwen38-flash-next-mtp.hgn"];
+const QWEN4_NGRAM: &[&str] = &["qwen4-35b-a3b-ngram.hgn", "qwen4-35b-a3b-ht4-ngram.hgn"];
+const QWEN4_VISION: &[&str] = &["qwen4-35b-a3b-vision.hgn"];
+const QWEN4_DRAFTERS: &[&str] = &[
+    "qwen4-35b-a3b-drafter-v2.hgn",
+    "qwen4-35b-a3b-dflash2-mixed.hgn",
+    "qwen4-35b-a3b-dflash2-ht5-mixed.hgn",
+];
 const REQUIRED_ASSETS: &[&str] = &[
     "config.json",
     "tokenizer.json",
@@ -817,6 +827,7 @@ pub struct HgnSource {
     owners: BTreeMap<String, usize>,
     config: Value,
     assets_root: PathBuf,
+    tokenizer_root: PathBuf,
     assets: BTreeMap<String, Signature>,
 }
 
@@ -834,21 +845,21 @@ impl HgnSource {
             root.clone()
         };
         let main = HgnSidecar::open(&model_path)?;
-        ensure!(
-            matches!(
-                main.identity.as_str(),
-                "qwen3.8-flash-next-v2"
-                    | "qwen3.8-flash-next-ht43"
-                    | "qwen3.8-flash-next-ht4"
-                    | "qwen3.8-flash-next-ht32"
-                    | "qwen4-35b-a3b-v2"
-                    | "qwen4-35b-a3b-ht43"
-                    | "qwen4-35b-a3b-ht4"
-                    | "qwen4-35b-a3b-ht32"
+        let (ngram, vision, mtp) = match main.identity.as_str() {
+            "qwen3.8-flash-next-v2"
+            | "qwen3.8-flash-next-ht43"
+            | "qwen3.8-flash-next-ht4"
+            | "qwen3.8-flash-next-ht32" => (FLASH_NGRAM, FLASH_VISION, FLASH_MTP),
+            "qwen4-35b-a3b-v2"
+            | "qwen4-35b-a3b-ht43"
+            | "qwen4-35b-a3b-ht4"
+            | "qwen4-35b-a3b-ht32"
+            | "qwen4-35b-a3b-ht5" => (QWEN4_NGRAM, QWEN4_VISION, &[][..]),
+            _ => bail!(
+                "unsupported HGN checkpoint identity {:?}; expected a Flash-Next or Qwen4-35B-A3B profile",
+                main.identity
             ),
-            "unsupported HGN checkpoint identity {:?}; expected Flash-Next or Qwen4-35B-A3B v2/HT43/HT4/HT32",
-            main.identity
-        );
+        };
         let parent = model_path.parent().context("HGN path has no parent")?;
         let assets_path = options.assets.as_deref().unwrap_or(parent);
         let metadata = fs::symlink_metadata(assets_path)?;
@@ -857,14 +868,15 @@ impl HgnSource {
             "--assets must be a real directory"
         );
         let assets_root = assets_path.canonicalize()?;
+        let tokenizer_root = tokenizer_root(&assets_root)?;
         let mut assets = BTreeMap::new();
         for &name in REQUIRED_ASSETS {
-            let signature = Signature::file(&assets_root.join(name))
+            let signature = Signature::file(&asset_file(&assets_root, &tokenizer_root, name))
                 .with_context(|| format!("missing required HGN asset {name}; supply --assets"))?;
             assets.insert(name.to_owned(), signature);
         }
         for &name in OPTIONAL_ASSETS {
-            let file = assets_root.join(name);
+            let file = asset_file(&assets_root, &tokenizer_root, name);
             match fs::symlink_metadata(&file) {
                 Ok(_) => {
                     assets.insert(name.to_owned(), Signature::file(&file)?);
@@ -882,36 +894,23 @@ impl HgnSource {
             owners: BTreeMap::new(),
             config,
             assets_root,
+            tokenizer_root,
             assets,
         };
         result.attach(main)?;
-        for (kind, supplied, filename, prefix) in [
-            (
-                "ngram",
-                options.ngram.as_deref(),
-                "qwen38-flash-next-ngram.hgn",
-                NGRAM_PREFIX,
-            ),
-            (
-                "vision",
-                options.vision.as_deref(),
-                "qwen38-flash-next-vision.hgn",
-                "model.visual.",
-            ),
-            (
-                "mtp",
-                options.mtp.as_deref(),
-                "qwen38-flash-next-mtp.hgn",
-                "mtp.",
-            ),
+        for (kind, supplied, filenames, prefix) in [
+            ("ngram", options.ngram.as_deref(), ngram, NGRAM_PREFIX),
+            ("vision", options.vision.as_deref(), vision, "model.visual."),
+            ("mtp", options.mtp.as_deref(), mtp, "mtp."),
         ] {
             let present = result.tensors.keys().any(|name| name.starts_with(prefix));
             if supplied.is_none() && present {
                 continue;
             }
-            let sidecar_path = supplied
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| parent.join(filename));
+            let sidecar_path = match supplied {
+                Some(path) => path.to_path_buf(),
+                None => default_sidecar(parent, kind, filenames)?,
+            };
             let part = HgnSidecar::open(&sidecar_path)
                 .with_context(|| format!("missing/invalid {kind} weights; supply --{kind}"))?;
             ensure!(
@@ -1001,7 +1000,7 @@ impl TensorSource for HgnSource {
             REQUIRED_ASSETS.contains(&name) || OPTIONAL_ASSETS.contains(&name),
             "unknown/unsafe HGN asset {name}"
         );
-        let path = self.assets_root.join(name);
+        let path = asset_file(&self.assets_root, &self.tokenizer_root, name);
         if let Some(signature) = self.assets.get(name) {
             signature.check(&path)?;
         } else {
@@ -1025,10 +1024,7 @@ impl TensorSource for HgnSource {
         for part in &self.parts {
             part.check_unchanged()?;
         }
-        for (name, signature) in &self.assets {
-            signature.check(&self.assets_root.join(name))?;
-        }
-        for &name in OPTIONAL_ASSETS {
+        for &name in REQUIRED_ASSETS.iter().chain(OPTIONAL_ASSETS) {
             self.asset_path(name)?;
         }
         Ok(())
@@ -1042,7 +1038,7 @@ impl TensorSource for HgnSource {
             .collect::<Result<Vec<_>>>()?;
         let mut assets = BTreeMap::new();
         for (name, signature) in &self.assets {
-            let path = self.assets_root.join(name);
+            let path = asset_file(&self.assets_root, &self.tokenizer_root, name);
             let mut file = signature.open(&path)?;
             let hash = container::fingerprint(&mut file, 0, signature.size)?;
             signature.check_open(&file, &path)?;
@@ -1058,6 +1054,55 @@ impl TensorSource for HgnSource {
     }
 }
 
+fn asset_file(assets: &Path, tokenizer: &Path, name: &str) -> PathBuf {
+    if name == "config.json" || name.ends_with("processor_config.json") {
+        assets.join(name)
+    } else {
+        tokenizer.join(name)
+    }
+}
+
+fn tokenizer_root(assets: &Path) -> Result<PathBuf> {
+    // Use the flat snapshot layout or the converter's tokenizer/ directory,
+    // never fill in missing files using a different layout or asset root.
+    match fs::symlink_metadata(assets.join("tokenizer.json")) {
+        Ok(_) => return Ok(assets.to_path_buf()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let tokenizer = assets.join("tokenizer");
+    match fs::symlink_metadata(&tokenizer) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "tokenizer assets must be in a real directory"
+            );
+            Ok(tokenizer)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(assets.to_path_buf()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn default_sidecar(parent: &Path, kind: &str, filenames: &[&str]) -> Result<PathBuf> {
+    let mut selected = None;
+    for filename in filenames {
+        let path = parent.join(filename);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                ensure!(
+                    selected.is_none(),
+                    "multiple {kind} sidecars; supply --{kind}"
+                );
+                selected = Some(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    selected.with_context(|| format!("missing {kind} weights; supply --{kind}"))
+}
+
 fn directory_model(root: &Path) -> Result<PathBuf> {
     let mut candidates = Vec::new();
     for entry in fs::read_dir(root)? {
@@ -1067,12 +1112,16 @@ fn directory_model(root: &Path) -> Result<PathBuf> {
         };
         if !name.ends_with(".hgn")
             || name.contains(".overlay")
-            || matches!(
-                name,
-                "qwen38-flash-next-ngram.hgn"
-                    | "qwen38-flash-next-vision.hgn"
-                    | "qwen38-flash-next-mtp.hgn"
-            )
+            || [
+                FLASH_NGRAM,
+                FLASH_VISION,
+                FLASH_MTP,
+                QWEN4_NGRAM,
+                QWEN4_VISION,
+                QWEN4_DRAFTERS,
+            ]
+            .iter()
+            .any(|filenames| filenames.contains(&name))
         {
             continue;
         }
@@ -1094,14 +1143,16 @@ fn encoding(code: u32, variant: u32) -> Result<Encoding> {
         (5, 2) => Encoding::Q4Cp,
         (7, 0) => Encoding::Q8G64,
         (10, 0) => Encoding::Fp8G128,
+        (11, 0) => Encoding::Q8S32,
         (16, 0x1204) => Encoding::Ht2,
         (16, 0x1206) => Encoding::Ht3,
         (16, 0x1208) => Encoding::Ht,
         (16, 0x1306) => Encoding::Ht3Pk16,
         (16, 0x1308) => Encoding::HtPk16,
+        (16, 0x130a) => Encoding::Ht5Pk16,
         (23, 128) => Encoding::I4r,
         (24, 64) => Encoding::Q6G64,
-        _ => bail!("unsupported HGN store/variant {code}/{variant:#x}; supported stores: 0,1,2,4,5/2,7,10,16/0x1204,16/0x1206,16/0x1208,16/0x1306,16/0x1308,23/128,24/64"),
+        _ => bail!("unsupported HGN store/variant {code}/{variant:#x}; supported stores: 0,1,2,4,5/2,7,10,11,16/0x1204,16/0x1206,16/0x1208,16/0x1306,16/0x1308,16/0x130a,23/128,24/64"),
     };
     Ok(value)
 }

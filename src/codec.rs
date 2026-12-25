@@ -1,4 +1,4 @@
-//! Bounded codecs for the native Flash-Next v2, HT43, HT4, and HT32 storage profiles.
+//! Bounded codecs for native Halogen storage profiles, including Qwen4 HT5.
 //!
 //! Layouts and golden vectors: jtsylve/hgn-spec 1.1.0, commit
 //! 79e75fd4ae7642478823525b0a3212951f584af5 (STORAGE.md, TEST-VECTORS.md).
@@ -22,6 +22,7 @@ pub enum Encoding {
     I64,
     Q4Cp,
     Q8G64,
+    Q8S32,
     Q6G64,
     Fp8G128,
     Ht,
@@ -32,6 +33,8 @@ pub enum Encoding {
     HtPk16,
     /// HT3 with codebook id 3 (`pk16`); variant `0x1306`.
     Ht3Pk16,
+    /// HT5 with codebook id 3 (`pk16`); variant `0x130a`. Qwen4-35B-A3B.
+    Ht5Pk16,
     I4r,
 }
 
@@ -45,7 +48,8 @@ impl Encoding {
             Self::Q4Cp => 5,
             Self::Q8G64 => 7,
             Self::Fp8G128 => 10,
-            Self::Ht | Self::Ht3 | Self::Ht2 | Self::HtPk16 | Self::Ht3Pk16 => 16,
+            Self::Q8S32 => 11,
+            Self::Ht | Self::Ht3 | Self::Ht2 | Self::HtPk16 | Self::Ht3Pk16 | Self::Ht5Pk16 => 16,
             Self::I4r => 23,
             Self::Q6G64 => 24,
         }
@@ -61,6 +65,7 @@ impl Encoding {
             Self::Ht2 => 0x1204,
             Self::HtPk16 => 0x1308,
             Self::Ht3Pk16 => 0x1306,
+            Self::Ht5Pk16 => 0x130a,
             Self::I4r => 128,
             _ => 0,
         }
@@ -68,6 +73,7 @@ impl Encoding {
 
     pub fn ht_bits(self) -> Option<usize> {
         match self {
+            Self::Ht5Pk16 => Some(5),
             Self::Ht | Self::HtPk16 => Some(4),
             Self::Ht3 | Self::Ht3Pk16 => Some(3),
             Self::Ht2 => Some(2),
@@ -79,7 +85,7 @@ impl Encoding {
     pub fn ht_codebook_table(self) -> Option<&'static [f32]> {
         match self {
             Self::Ht | Self::Ht3 | Self::Ht2 => Some(ht_codebook()),
-            Self::HtPk16 | Self::Ht3Pk16 => Some(crate::ht_codebook::pk16_table()),
+            Self::HtPk16 | Self::Ht3Pk16 | Self::Ht5Pk16 => Some(crate::ht_codebook::pk16_table()),
             _ => None,
         }
     }
@@ -109,8 +115,7 @@ pub const NF4_CODEBOOK: [f32; 16] = [
 pub fn q4c_codebook() -> [f32; 16] {
     NF4_CODEBOOK
 }
-/// Encoding backend for HT3/HT4 trellis search only.
-/// Encoding rotations remain on CPU. I4R chooses its independent backend through
+/// Encoding backend for HT trellis coding and rotations. I4R selects its backend through
 /// [`I4rBackend`], and verification through [`crate::verify_gpu::DecodeBackend`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -379,6 +384,10 @@ pub fn payload_layout(encoding: Encoding, rows: usize, cols: usize) -> Result<Pa
             ensure!(cols % 64 == 0, "Q8G64 columns must be divisible by 64");
             mul(n, add(k, k / 16)?)?
         }
+        Encoding::Q8S32 => {
+            ensure!(cols % 32 == 0, "Q8S32 columns must be divisible by 32");
+            mul(n, pad(add(k, k / 16)?, 16)?)?
+        }
         Encoding::Q6G64 => {
             ensure!(cols % 64 == 0, "Q6G64 columns must be divisible by 64");
             mul(n, pad(mul(k / 16, 13)?, 16)?)?
@@ -391,7 +400,13 @@ pub fn payload_layout(encoding: Encoding, rows: usize, cols: usize) -> Result<Pa
             layout.scales_offset = pad(values, 64)?;
             add(layout.scales_offset, 4)?
         }
-        Encoding::Ht | Encoding::Ht3 | Encoding::Ht2 | Encoding::HtPk16 | Encoding::Ht3Pk16 | Encoding::I4r => {
+        Encoding::Ht
+        | Encoding::Ht3
+        | Encoding::Ht2
+        | Encoding::HtPk16
+        | Encoding::Ht3Pk16
+        | Encoding::Ht5Pk16
+        | Encoding::I4r => {
             ensure!(
                 rows % 128 == 0 && cols % 128 == 0,
                 "rotated matrices require rows and columns divisible by 128"
@@ -669,7 +684,7 @@ fn unrotate_in_place(values: &mut [f32], rows: usize, cols: usize, meta: &QuantM
     }
 }
 
-// Callers clamp to integral code bounds inside [-8, 255]. Adding this exact
+// Callers clamp to integral code bounds inside [-127, 255]. Adding this exact
 // bias puts every value in the f32 binade with unit spacing, so the addition
 // performs RNE; conversion and bias removal are then exact integer operations.
 // Clamping before rounding is equivalent here because both bounds are integers.
@@ -834,6 +849,33 @@ fn encode_affine(input: &[f32], rows: usize, cols: usize, bits: u32) -> Result<E
             let record = if bits == 8 { cols } else { 3 * cols / 4 } + 4 * g;
             row[record..record + 2].copy_from_slice(&scale.to_le_bytes());
             row[record + 2..record + 4].copy_from_slice(&bias.to_le_bytes());
+        }
+    }
+    Ok(EncodedBlock {
+        codes,
+        scales: Vec::new(),
+    })
+}
+
+fn encode_q8s32(input: &[f32], rows: usize, cols: usize, bytes: usize) -> Result<EncodedBlock> {
+    let mut codes = vec![0; bytes];
+    let stride = bytes / rows;
+    for (row, source) in codes.chunks_exact_mut(stride).zip(input.chunks_exact(cols)) {
+        let (quants, scales) = row.split_at_mut(cols);
+        for (group, (quant, scale)) in source
+            .chunks_exact(32)
+            .zip(quants.chunks_exact_mut(32).zip(scales.chunks_exact_mut(2)))
+        {
+            let max_abs = group.iter().fold(0.0f32, |max, x| max.max(x.abs()));
+            let half = f16::from_f64(f64::from(max_abs) / 127.0);
+            ensure!(half.is_finite(), "Q8S32 scale exceeds finite f16 range");
+            scale.copy_from_slice(&half.to_le_bytes());
+            let step = half.to_f32();
+            if step != 0.0 {
+                for (code, &value) in quant.iter_mut().zip(group) {
+                    *code = round_small_code(value / step, -127.0, 127.0) as i8 as u8;
+                }
+            }
         }
     }
     Ok(EncodedBlock {
@@ -1230,10 +1272,11 @@ fn encode_ht_gpu_rotated(
     native_ht_tile_count(count)?;
     let sources: Vec<*const f32> = parts.iter().map(|(values, _)| values.as_ptr()).collect();
     let scales: Vec<*const f32> = parts.iter().map(|(_, sv)| sv.as_ptr()).collect();
-    let mut symbols = vec![0u8; count];
+    let packed = meta.ht_backend == HtBackend::Cuda && bits == 5;
+    let mut output = vec![0u8; if packed { count / 8 * bits } else { count }];
     // SAFETY: each part holds rows*cols finite values and rows scales, su holds
-    // cols signs (validated by the caller); symbols holds every tile's 256
-    // symbols. The native backend synchronizes before return and keeps no pointers.
+    // cols signs (validated by the caller). Rotated CUDA HT5 writes 160 bytes
+    // per tile; all other calls write 256. No pointers survive the return.
     let result = unsafe {
         native(
             sources.as_ptr(),
@@ -1241,7 +1284,7 @@ fn encode_ht_gpu_rotated(
             scales.as_ptr(),
             c_int::try_from(parts.len())?,
             codebook.as_ptr(),
-            symbols.as_mut_ptr(),
+            output.as_mut_ptr(),
             c_int::try_from(rows / 128)?,
             c_int::try_from(cols)?,
             meta.ht_beam as c_int,
@@ -1257,7 +1300,7 @@ fn encode_ht_gpu_rotated(
         meta.ht_backend.label(),
         last_error()
     );
-    Ok(Some(pack_ht_symbols(&symbols, bits)))
+    Ok(Some(if packed { output } else { pack_ht_symbols(&output, bits) }))
 }
 
 const GPU_HT_ROTATION_REJECTED: c_int = -6;
@@ -1298,8 +1341,8 @@ fn ht_band_value_count(rows: usize, cols: usize, paired: bool) -> Result<usize> 
     // Tiles are independent and stored band-major, so several complete
     // bands in one call equal the concatenation of single-band calls.
     ensure!(
-        rows > 0 && rows % 128 == 0 && cols > 0 && cols % 128 == 0 && (!paired || rows == 128),
-        "HT encoding requires complete 128-row bands (one band when paired) and columns divisible by 128"
+        rows > 0 && rows % 128 == 0 && cols > 0 && cols % 128 == 0,
+        "HT encoding requires complete 128-row bands and columns divisible by 128"
     );
     let count = rows
         .checked_mul(cols)
@@ -1323,10 +1366,7 @@ fn encode_ht_tiles(
     codebook: &[f32],
 ) -> Result<Vec<u8>> {
     let count = native_ht_tile_count(tiles.len())?;
-    ensure!(
-        bits == 2 || bits == 3 || bits == 4,
-        "unsupported HT code width"
-    );
+    ensure!((2..=5).contains(&bits), "unsupported HT code width");
     ensure!(codebook.len() == 65536, "HT codebook must have 65536 entries");
     ensure!(
         tiles.iter().all(|x| x.is_finite() && x.abs() <= 1.0e17),
@@ -1432,7 +1472,7 @@ pub fn encode_rows(
         None
     };
     let count = element_count(input, rows, cols)?;
-    payload_layout(encoding, rows, cols)?;
+    let layout = payload_layout(encoding, rows, cols)?;
     match encoding {
         Encoding::Bf16 | Encoding::F16 | Encoding::F32 => {
             let width = if encoding == Encoding::F32 { 4 } else { 2 };
@@ -1461,6 +1501,7 @@ pub fn encode_rows(
             backend => encode_q4_gpu(backend, input, rows, cols, meta.codebook),
         },
         Encoding::Q8G64 => encode_affine(input, rows, cols, 8),
+        Encoding::Q8S32 => encode_q8s32(input, rows, cols, usize::try_from(layout.len)?),
         Encoding::Q6G64 => encode_affine(input, rows, cols, 6),
         Encoding::Fp8G128 => {
             ensure!(
@@ -1475,7 +1516,12 @@ pub fn encode_rows(
                 scales: Vec::new(),
             })
         }
-        Encoding::Ht | Encoding::Ht3 | Encoding::Ht2 | Encoding::HtPk16 | Encoding::Ht3Pk16 => {
+        Encoding::Ht
+        | Encoding::Ht3
+        | Encoding::Ht2
+        | Encoding::HtPk16
+        | Encoding::Ht3Pk16
+        | Encoding::Ht5Pk16 => {
             validate_rotation(rows, cols, meta, false)?;
             let codebook = encoding.ht_codebook_table().unwrap();
             {
@@ -1538,11 +1584,9 @@ pub fn encode_i64(values: &[i64]) -> Vec<u8> {
     bytes
 }
 
-/// HT expert gate/up requires paired bands: gate rows [128p,128p+128),
-/// up rows [640+128p,768+128p). Append the five returned pairs for one expert,
-/// then concatenate experts. Within each column tile, 8 gate tiles precede
-/// 8 up tiles; neither concatenating complete projections nor row interleaving
-/// is the on-disk layout. Down experts use ordinary encode_rows bands.
+/// Encode corresponding 128-row gate/up bands of one expert. CPU and CUDA
+/// HT5 accept multiple pairs with one shared input rotation. Pairs are
+/// band-major; each column strip contains eight gate tiles then eight up tiles.
 pub fn encode_ht_gate_up_bands(
     encoding: Encoding,
     gate: &[f32],
@@ -1552,11 +1596,16 @@ pub fn encode_ht_gate_up_bands(
     up_meta: &QuantMeta<'_>,
 ) -> Result<Vec<u8>> {
     let bits = encoding.ht_bits().context("gate/up bands require HT")?;
-    let paired_count = ht_band_value_count(128, cols, true)?;
-    element_count(gate, 128, cols)?;
-    element_count(up, 128, cols)?;
-    validate_rotation(128, cols, gate_meta, false)?;
-    validate_rotation(128, cols, up_meta, false)?;
+    let rows = if encoding == Encoding::Ht5Pk16 && gate_meta.ht_backend != HtBackend::Hip {
+        gate_meta.sv.len()
+    } else {
+        128
+    };
+    let paired_count = ht_band_value_count(rows, cols, true)?;
+    element_count(gate, rows, cols)?;
+    element_count(up, rows, cols)?;
+    validate_rotation(rows, cols, gate_meta, false)?;
+    validate_rotation(rows, cols, up_meta, false)?;
     ensure!(
         gate_meta.su == up_meta.su,
         "gate and up must share the same input signs"
@@ -1573,7 +1622,7 @@ pub fn encode_ht_gate_up_bands(
         if let Some(codes) = encode_ht_gpu_rotated(
             &[(gate, gate_meta.sv), (up, up_meta.sv)],
             gate_meta.su,
-            128,
+            rows,
             cols,
             gate_meta,
             bits,
@@ -1585,7 +1634,7 @@ pub fn encode_ht_gate_up_bands(
     let mut tiles = vec![0.0; paired_count];
     rotate_into(
         gate,
-        128,
+        rows,
         cols,
         gate_meta,
         RotationOrder::Tiles {
@@ -1596,7 +1645,7 @@ pub fn encode_ht_gate_up_bands(
     )?;
     rotate_into(
         up,
-        128,
+        rows,
         cols,
         up_meta,
         RotationOrder::Tiles {
@@ -1799,6 +1848,25 @@ pub fn decode_rows(
                 }
             }
         }
+        Encoding::Q8S32 => {
+            let stride = code_len / rows;
+            for (row, values) in block.codes.chunks_exact(stride).zip(values.chunks_exact_mut(cols)) {
+                let (codes, scales) = row.split_at(cols);
+                let (scales, padding) = scales.split_at(cols / 16);
+                ensure!(padding.iter().all(|&byte| byte == 0), "nonzero Q8S32 row padding");
+                for ((codes, values), scale) in codes
+                    .chunks_exact(32)
+                    .zip(values.chunks_exact_mut(32))
+                    .zip(scales.chunks_exact(2))
+                {
+                    let scale = read_half(scale);
+                    ensure!(scale.is_finite() && scale >= 0.0, "invalid Q8S32 scale");
+                    for (value, &code) in values.iter_mut().zip(codes) {
+                        *value = f32::from(code as i8) * scale;
+                    }
+                }
+            }
+        }
         Encoding::Q8G64 | Encoding::Q6G64 => {
             let stride = code_len / rows;
             let records = if encoding == Encoding::Q8G64 {
@@ -1837,7 +1905,12 @@ pub fn decode_rows(
                 *value = fp8_decode(code) * meta.fp8_scale;
             }
         }
-        Encoding::Ht | Encoding::Ht3 | Encoding::Ht2 | Encoding::HtPk16 | Encoding::Ht3Pk16 => {}
+        Encoding::Ht
+        | Encoding::Ht3
+        | Encoding::Ht2
+        | Encoding::HtPk16
+        | Encoding::Ht3Pk16
+        | Encoding::Ht5Pk16 => {}
         Encoding::I64 => unreachable!(),
     }
     if encoding.ht_bits().is_some() || encoding == Encoding::I4r {
@@ -2673,6 +2746,66 @@ mod tests {
     }
 
     #[test]
+    fn q8s32_rows_match_signed_code_and_scale_golden() {
+        let mut input = [0.0; 128];
+        input[..4].copy_from_slice(&[-127.0, 127.0, 1.5, -2.5]);
+        input[32..35].copy_from_slice(&[-63.5, 63.5, 0.75]);
+        let meta = QuantMeta::default();
+        let mut block = encode_rows(Encoding::Q8S32, &input, 2, 64, &meta).unwrap();
+
+        let mut expected = vec![0; 160];
+        expected[..4].copy_from_slice(&[129, 127, 2, 254]);
+        expected[32..35].copy_from_slice(&[129, 127, 2]);
+        expected[64..68].copy_from_slice(&[0, 0x3c, 0, 0x38]);
+        assert_eq!(block.codes, expected);
+        assert!(block.scales.is_empty());
+        input[2..4].copy_from_slice(&[2.0, -2.0]);
+        input[34] = 1.0;
+        assert_eq!(decode_rows(Encoding::Q8S32, &block, 2, 64, &meta).unwrap(), input);
+
+        block.codes[79] = 1;
+        assert!(decode_rows(Encoding::Q8S32, &block, 2, 64, &meta).is_err());
+    }
+
+    #[test]
+    fn ht5_cpu_tile_matches_published_pk16_golden() {
+        // First tile of layers.0.linear_attn.in_proj_qkv.weight in the
+        // published Qwen4-35B-A3B HT5 checkpoint. The FP16 digest was derived
+        // independently by walking the circular stream one bit at a time.
+        let golden = hex(concat!(
+            "ab7b3858040e441528d78d81abd63a73230f9cc53ce15bfbbfdd96767c5b905d",
+            "10e8b29dc887c3beb261e1635b0992c243cc4f231a9b8fe7370b2088a4ad373f",
+            "550433b12579b23ff05d234a5bd8103f8d64e1a52f274e2db770cfa01e26b72b",
+            "aa00b6cd75965b39a73dbb555c9f29ab739ad82d813ae609464cce44c81b7bc3",
+            "41ed488053b08ca5c158e161a739f92e12393accada7db34e59c8bbe94b96fba",
+        ));
+        let codebook = crate::ht_codebook::pk16_table();
+        let mut source = [0.0; 256];
+        decode_ht_tile(&golden, 5, codebook, &mut source);
+        let halves: Vec<u8> = source
+            .iter()
+            .flat_map(|&value| f16::from_f32(value).to_le_bytes())
+            .collect();
+        for (index, bits) in [(0, 0x344d), (6, 0xbc0a), (12, 0xb8c7)] {
+            assert_eq!(f16::from_f32(source[index]).to_bits(), bits, "value {index}");
+        }
+        assert_eq!(
+            digest(&halves),
+            "6ecc538ee6fa610977e5c918d1616989b795714dc8243dcea2c93bd2cb2c50f4"
+        );
+
+        for ht_beam in [0, 128] {
+            let meta = QuantMeta {
+                ht_beam,
+                ..QuantMeta::default()
+            };
+            let packed = encode_ht_tiles(&source, &meta, 5, codebook).unwrap();
+            assert_eq!(packed.len(), 160);
+            assert_eq!(packed, golden, "beam width {ht_beam}");
+        }
+    }
+
+    #[test]
     fn ht3_fixed_search_closes_thirteen_bits_not_five_whole_symbols() {
         let mut source = [0.0; 256];
         decode_ht_tile(&spec_words(24), 3, ht_codebook(), &mut source);
@@ -3039,7 +3172,7 @@ mod backend_tests {
         };
         assert_eq!(result, 0);
         assert_eq!(output, [0x55; 256]);
-        for (count, beam, bits) in [(-1, 1, 4), (1, 0, 4), (1, 257, 4), (1, 1, 2), (1, 1, 5)] {
+        for (count, beam, bits) in [(-1, 1, 4), (1, 0, 4), (1, 257, 4), (1, 1, 1), (1, 1, 6)] {
             // SAFETY: invalid scalar parameters must be rejected before any
             // buffer access; the valid-count cases have complete host buffers.
             let result = unsafe {
@@ -3221,6 +3354,33 @@ mod backend_tests {
                 assert_eq!(pack_ht_symbols(&gpu, bits), pack_ht_symbols(&cpu, bits));
             }
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a visible CUDA device; HT5 cutoff and parent ties"]
+    fn cuda_ht5_ties_and_changed_pk16_match_cpu() {
+        HtBackend::Cuda.preflight().unwrap();
+        let mut table = crate::ht_codebook::pk16_table().to_vec();
+        let tiles = tile_corpus(5);
+        let compare = |book: &[f32], beam| {
+            assert_eq!(
+                native_symbols(HtBackend::Cuda, &tiles, book, beam, 5),
+                native_symbols(HtBackend::Cpu, &tiles, book, beam, 5),
+                "HT5 beam={beam}"
+            );
+        };
+        compare(&table, 128);
+        // Reuse the pointer, but make many parents compete at exactly the
+        // same cost and force cutoffs inside runs spanning multiple warps.
+        for (state, entry) in table.iter_mut().enumerate() {
+            *entry = ((state.wrapping_mul(73) % 17) as f32 - 8.0) / 8.0;
+        }
+        for beam in [1, 33, 128, 256] {
+            compare(&table, beam);
+        }
+        table.copy_from_slice(crate::ht_codebook::pk16_table());
+        compare(&table, 128);
     }
 
     #[cfg(any(feature = "hip", feature = "cuda"))]

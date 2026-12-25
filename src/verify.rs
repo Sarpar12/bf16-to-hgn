@@ -470,6 +470,11 @@ impl<'a> SourceCoverage<'a> {
     }
 }
 
+enum PairedBatch {
+    Payload(Vec<u8>),
+    Decoded(Vec<f32>),
+}
+
 struct PayloadVerifier<'a> {
     snapshot: &'a dyn TensorSource,
     options: &'a Options,
@@ -686,6 +691,8 @@ impl PayloadVerifier<'_> {
                     su,
                     sv,
                 )?
+            } else if tensor.encoding == Encoding::Q8S32 {
+                decode_q8s32_independent(&block.codes, cols)?
             } else if tensor.encoding == Encoding::I4r && self.decode_backend.is_gpu() {
                 verify_gpu::decode_i4r(self.decode_backend, &block, take, cols, &meta)?
             } else {
@@ -751,14 +758,40 @@ impl PayloadVerifier<'_> {
         let mut totals = ErrorTotals::default();
         let mut hash = Sha256::new();
         let mut consumed = 0u64;
-        for expert in 0..experts {
-            pending_up.clear();
-            for band in 0..projection_rows / 128 {
-                let offset = (expert * (projection_rows / 128) + band) as u64 * paired_bytes as u64;
-                let bytes = reader.read_at(index, offset, paired_bytes)?;
+        let per_expert = projection_rows / BLOCK_ROWS;
+        let pairs = experts.checked_mul(per_expert).context("paired HT count overflow")?;
+        // Limit decoded host values, not experts: thin experts share a call
+        // while a very wide pair can still be split by the native decoder.
+        let cuda = self.decode_backend == DecodeBackend::Cuda;
+        let limit = if cuda { ((1usize << 23) / cols / 256).max(1) } else { 1 };
+        let rotations = &self.rotations;
+        let gate_row = |pair: usize| pair / per_expert * expert_rows + pair % per_expert * BLOCK_ROWS;
+        let batches = (0..pairs).step_by(limit).map(|start| -> Result<_> {
+            let count = limit.min(pairs - start);
+            let offset = start.checked_mul(paired_bytes).context("paired verification offset overflow")?;
+            let len = count.checked_mul(paired_bytes).context("paired verification size overflow")?;
+            let bytes = reader.read_at(index, offset as u64, len)?;
+            let batch = if cuda {
+                let (su, _) = verification_rotation_slice(tensor, rotations, gate_row(start), BLOCK_ROWS)?;
+                let mut sv = Vec::with_capacity(count * 256);
+                for pair in start..start + count {
+                    for row in [gate_row(pair), gate_row(pair) + projection_rows] {
+                        let (_, scales) = verification_rotation_slice(tensor, rotations, row, BLOCK_ROWS)?;
+                        sv.extend_from_slice(scales);
+                    }
+                }
+                PairedBatch::Decoded(verify_gpu::decode_cuda_pairs(
+                    &bytes, bits, su, &sv, verification_codebook(tensor.encoding)?,
+                )?)
+            } else {
+                PairedBatch::Payload(bytes)
+            };
+            Ok((start, count, batch))
+        });
+        let mut check = |(start, count, batch): (usize, usize, PairedBatch)| -> Result<()> {
+            for pair in start..start + count {
                 for is_up in [false, true] {
-                    let row =
-                        expert * expert_rows + band * 128 + if is_up { projection_rows } else { 0 };
+                    let row = gate_row(pair) + if is_up { projection_rows } else { 0 };
                     if self.stage.is_enabled() {
                         tensor_progress::rows(
                             self.stage,
@@ -785,18 +818,20 @@ impl PayloadVerifier<'_> {
                     consumed = consumed
                         .checked_add(raw.len() as u64)
                         .context("source coverage overflow")?;
-                    let (su, sv) = verification_rotation_slice(tensor, &self.rotations, row, 128)?;
-                    let decoded = decode_ht_for_verification(
-                        self.decode_backend,
-                        tensor.encoding,
-                        &bytes,
-                        bits,
-                        cols,
-                        Some(is_up),
-                        su,
-                        sv,
-                    )?;
-                    accumulate_errors(&mut totals, &source, &decoded)?;
+                    match &batch {
+                        PairedBatch::Decoded(decoded) => {
+                            let plane = (pair - start) * 2 + usize::from(is_up);
+                            let first = plane * BLOCK_ROWS * cols;
+                            accumulate_errors(&mut totals, &source, &decoded[first..first + BLOCK_ROWS * cols])?;
+                        }
+                        PairedBatch::Payload(bytes) => {
+                            let (su, sv) = verification_rotation_slice(tensor, rotations, row, BLOCK_ROWS)?;
+                            let decoded = decode_ht_for_verification(
+                                self.decode_backend, tensor.encoding, bytes, bits, cols, Some(is_up), su, sv,
+                            )?;
+                            accumulate_errors(&mut totals, &source, &decoded)?;
+                        }
+                    }
                     if self.stage.is_enabled() {
                         tensor_progress::rows(
                             self.stage,
@@ -811,8 +846,37 @@ impl PayloadVerifier<'_> {
                     }
                     self.stage.advance((128 * cols) as u64);
                 }
+                // Batches may straddle an expert or end inside one. The hash
+                // always covers all gate rows before the matching up rows.
+                if (pair + 1) % per_expert == 0 {
+                    hash.update(&pending_up);
+                    pending_up.clear();
+                }
             }
-            hash.update(&pending_up);
+            Ok(())
+        };
+        if cuda && pairs > limit {
+            // The worker owns the payload reader; source reads, hashing and
+            // sequential FP64 checks stay on the caller in canonical order.
+            std::thread::scope(|scope| -> Result<()> {
+                let (send, receive) = std::sync::mpsc::sync_channel(0);
+                scope.spawn(move || {
+                    for batch in batches {
+                        let failed = batch.is_err();
+                        if send.send(batch).is_err() || failed {
+                            break;
+                        }
+                    }
+                });
+                for batch in receive {
+                    check(batch?)?;
+                }
+                Ok(())
+            })?;
+        } else {
+            for batch in batches {
+                check(batch?)?;
+            }
         }
         self.sources.record(info, hash, consumed)?;
         Ok(totals)
@@ -981,18 +1045,37 @@ fn verification_rotation_slice<'a>(
     ))
 }
 
+fn verification_ht_table(mix: impl Fn(u16) -> u32) -> Vec<f32> {
+    (0..=u16::MAX)
+        .map(|state| {
+            let mixed = mix(state);
+            let sum =
+                (mixed & 255) + ((mixed >> 8) & 255) + ((mixed >> 16) & 255) + (mixed >> 24);
+            let exact = (1774i64 * i64::from(sum) - 905216) as f64 / 262144.0;
+            half::f16::from_f64(exact).to_f32()
+        })
+        .collect()
+}
+
 pub(crate) static VERIFICATION_HT_CODEBOOK: std::sync::LazyLock<Vec<f32>> =
     std::sync::LazyLock::new(|| {
-        (0..=u16::MAX)
-            .map(|state| {
-                let mixed = u32::from(state).wrapping_mul(0x83dcd12d);
-                let sum =
-                    (mixed & 255) + ((mixed >> 8) & 255) + ((mixed >> 16) & 255) + (mixed >> 24);
-                let exact = (1774i64 * i64::from(sum) - 905216) as f64 / 262144.0;
-                half::f16::from_f64(exact).to_f32()
-            })
-            .collect()
+        verification_ht_table(|state| u32::from(state).wrapping_mul(0x83dcd12d))
     });
+
+static VERIFICATION_PK16_CODEBOOK: std::sync::LazyLock<Vec<f32>> =
+    std::sync::LazyLock::new(|| {
+        verification_ht_table(|state| {
+            u32::from(state.wrapping_mul(0x8d27)) | (u32::from(state.wrapping_mul(0xb27b)) << 16)
+        })
+    });
+
+fn verification_codebook(encoding: Encoding) -> Result<&'static [f32]> {
+    match encoding {
+        Encoding::Ht | Encoding::Ht2 | Encoding::Ht3 => Ok(&VERIFICATION_HT_CODEBOOK),
+        Encoding::HtPk16 | Encoding::Ht3Pk16 | Encoding::Ht5Pk16 => Ok(&VERIFICATION_PK16_CODEBOOK),
+        _ => bail!("HT verification requires an HT encoding"),
+    }
+}
 
 fn decode_ht_for_verification(
     backend: DecodeBackend,
@@ -1004,9 +1087,7 @@ fn decode_ht_for_verification(
     su: &[f32],
     sv: &[f32],
 ) -> Result<Vec<f32>> {
-    let codebook = encoding
-        .ht_codebook_table()
-        .context("HT verification requires an HT encoding")?;
+    let codebook = verification_codebook(encoding)?;
     match backend {
         DecodeBackend::Cpu => decode_ht_independent(bytes, bits, cols, paired, su, sv, codebook),
         DecodeBackend::Hip | DecodeBackend::Cuda => verify_gpu::decode_ht(
@@ -1036,10 +1117,7 @@ pub(crate) fn decode_ht_independent(
     sv: &[f32],
     codebook: &[f32],
 ) -> Result<Vec<f32>> {
-    ensure!(
-        bits == 2 || bits == 3 || bits == 4,
-        "invalid HT verifier width"
-    );
+    ensure!((2..=5).contains(&bits), "invalid HT verifier width");
     ensure!(
         cols > 0 && cols % 128 == 0 && su.len() == cols && sv.len() == 128,
         "invalid HT verifier geometry"
@@ -1104,6 +1182,36 @@ pub(crate) fn decode_ht_independent(
         "nonfinite HT verifier value"
     );
     Ok(values)
+}
+
+fn q8s32_row_layout(cols: usize) -> Result<(usize, usize)> {
+    ensure!(cols > 0 && cols % 32 == 0, "invalid Q8S32 row width");
+    let end = cols
+        .checked_add(cols / 32 * 2)
+        .context("Q8S32 row size overflow")?;
+    let stride = end.checked_add(15).context("Q8S32 stride overflow")? & !15;
+    Ok((end, stride))
+}
+
+fn decode_q8s32_independent(bytes: &[u8], cols: usize) -> Result<Vec<f32>> {
+    let (end, stride) = q8s32_row_layout(cols)?;
+    ensure!(bytes.len() % stride == 0, "incomplete Q8S32 row");
+    let mut decoded = Vec::with_capacity(bytes.len() / stride * cols);
+    for row in bytes.chunks_exact(stride) {
+        ensure!(
+            row[end..].iter().all(|&b| b == 0),
+            "nonzero Q8S32 row padding"
+        );
+        for (codes, scale) in row[..cols]
+            .chunks_exact(32)
+            .zip(row[cols..end].chunks_exact(2))
+        {
+            let scale = half::f16::from_le_bytes([scale[0], scale[1]]).to_f32();
+            ensure!(scale.is_finite(), "non-finite Q8S32 scale");
+            decoded.extend(codes.iter().map(|&code| f32::from(code as i8) * scale));
+        }
+    }
+    Ok(decoded)
 }
 
 fn check_ngram_order(shards: &[String]) -> Result<()> {
@@ -1194,14 +1302,16 @@ fn check_quant_metadata(
             );
             Ok(scale)
         }
-        Encoding::Q8G64
-        | Encoding::Q6G64
-        | Encoding::Ht
-        | Encoding::Ht3
-        | Encoding::Ht2
-        | Encoding::HtPk16
-        | Encoding::Ht3Pk16
-        | Encoding::I4r => Ok(1.0),
+        Encoding::Q8S32 => {
+            let (_, stride) = q8s32_row_layout(cols)?;
+            let len = (rows as u64)
+                .checked_mul(stride as u64)
+                .context("Q8S32 payload size overflow")?;
+            ensure!(len == layout.len, "invalid Q8S32 payload size");
+            Ok(1.0)
+        }
+        Encoding::Q8G64 | Encoding::Q6G64 | Encoding::I4r => Ok(1.0),
+        _ if encoding.ht_bits().is_some() => Ok(1.0),
         _ => bail!("not a quantized matrix encoding"),
     }
 }
@@ -1252,19 +1362,6 @@ fn read_block(
                 .checked_mul(layout.scale_row_stride)
                 .context("scale size overflow")?,
         ),
-        Encoding::Ht | Encoding::HtPk16 => (first / 2, count / 2, 0, 0),
-        Encoding::Ht3 | Encoding::Ht3Pk16 => (
-            first.checked_mul(3).context("HT3 offset overflow")? / 8,
-            count.checked_mul(3).context("HT3 size overflow")? / 8,
-            0,
-            0,
-        ),
-        Encoding::Ht2 => (
-            first.checked_mul(2).context("HT2 offset overflow")? / 8,
-            count.checked_mul(2).context("HT2 size overflow")? / 8,
-            0,
-            0,
-        ),
         Encoding::Bf16 => (
             first.checked_mul(2).context("BF16 offset overflow")?,
             count.checked_mul(2).context("BF16 size overflow")?,
@@ -1272,8 +1369,12 @@ fn read_block(
             0,
         ),
         Encoding::Fp8G128 => (first, count, 0, 0),
-        Encoding::Q8G64 | Encoding::Q6G64 => {
-            let stride = codec::payload_layout(encoding, 1, cols)?.len;
+        Encoding::Q8G64 | Encoding::Q6G64 | Encoding::Q8S32 => {
+            let stride = if encoding == Encoding::Q8S32 {
+                q8s32_row_layout(cols)?.1 as u64
+            } else {
+                codec::payload_layout(encoding, 1, cols)?.len
+            };
             (
                 (row as u64)
                     .checked_mul(stride)
@@ -1285,7 +1386,15 @@ fn read_block(
                 0,
             )
         }
-        _ => bail!("not a quantized block encoding"),
+        _ => {
+            let bits = encoding.ht_bits().context("not a quantized block encoding")? as u64;
+            (
+                first.checked_mul(bits).context("HT offset overflow")? / 8,
+                count.checked_mul(bits).context("HT size overflow")? / 8,
+                0,
+                0,
+            )
+        }
     };
     let codes = reader.read_at(index, codes_offset, usize::try_from(codes_len)?)?;
     let scales = if scales_len == 0 {
@@ -1383,6 +1492,7 @@ mod tests {
             ("q6", "BF16", vec![2, 320]),
             ("indices", "I64", vec![3]),
             ("float", "F32", vec![4]),
+            ("q8s32", "BF16", vec![129, 64]),
             (TABLE_SOURCE, "BF16", vec![3, 160]),
         ];
         let mut payload = Vec::new();
@@ -1432,7 +1542,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let tensors = specifications[..5]
+        let tensors = specifications[..6]
             .iter()
             .map(|(name, _, shape)| TensorPlan {
                 name: (*name).into(),
@@ -1440,6 +1550,7 @@ mod tests {
                 encoding: match *name {
                     "quant" => Encoding::Q4Cp,
                     "q6" => Encoding::Q6G64,
+                    "q8s32" => Encoding::Q8S32,
                     "indices" => Encoding::I64,
                     "float" => Encoding::F32,
                     _ => Encoding::Bf16,
@@ -1572,10 +1683,11 @@ mod tests {
             &Progress::disabled(),
         )
         .unwrap();
-        assert_eq!(report.source_tensors, 6);
-        assert_eq!(report.output_tensors, 6);
-        assert_eq!(report.errors.len(), 6);
+        assert_eq!(report.source_tensors, 7);
+        assert_eq!(report.output_tensors, 7);
+        assert_eq!(report.errors.len(), 7);
         assert_eq!(report.errors["model.hgn:quant"].values, 129 * 32);
+        assert_eq!(report.errors["model.hgn:q8s32"].values, 129 * 64);
         assert_eq!(report.errors["table.hgn:table"].values, 3 * 160);
         for name in ["raw", "indices", "float"] {
             assert_eq!(
@@ -1693,6 +1805,31 @@ mod tests {
         patch_payload(&fixture, 0, 2, 260, &[1]);
         reseal(&fixture, 0, 2);
         assert_rejected(&fixture, "nonzero affine-row padding");
+    }
+
+    #[test]
+    fn q8s32_verifier_decodes_signed_codes_and_little_endian_group_scales() {
+        let mut row = [0u8; 80];
+        row[31] = 0x81;
+        row[32] = 0x7f;
+        row[64..68].copy_from_slice(&[0, 0x38, 0, 0x40]); // 0.5, 2.0
+        let decoded = decode_q8s32_independent(&row, 64).unwrap();
+        assert_eq!(decoded[30..34], [0.0, -63.5, 254.0, 0.0]);
+    }
+
+    #[test]
+    fn q8s32_checks_the_partial_final_block_padding_and_scales() {
+        // 64 signed codes + two little-endian scales, then pad to 80 bytes.
+        let last_row = 128 * 80;
+        for (offset, bytes, message) in [
+            (last_row + 68, vec![1], "nonzero Q8S32 row padding"),
+            (last_row + 66, vec![0, 0x7c], "non-finite Q8S32 scale"),
+        ] {
+            let fixture = fixture();
+            patch_payload(&fixture, 0, 5, offset, &bytes);
+            reseal(&fixture, 0, 5);
+            assert_rejected(&fixture, message);
+        }
     }
 
     #[test]

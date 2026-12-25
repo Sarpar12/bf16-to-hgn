@@ -14,15 +14,18 @@
 #include <math_constants.h>
 
 #include <array>
+#include <atomic>
 #include <cfenv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <new>
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <xmmintrin.h>
@@ -50,6 +53,9 @@
 namespace {
 constexpr int kStates = 65536;
 constexpr int kLength = 256;
+constexpr int kMinHtBits = 2;
+constexpr int kMaxHtBits = 5;
+constexpr bool is_ht_width(int bits) { return bits >= kMinHtBits && bits <= kMaxHtBits; }
 constexpr int kMaxBeam = 256;
 constexpr int kThreads = 256;
 // Tiles per launch. Blocks are persistent: the grid is bounded by co-resident
@@ -63,10 +69,15 @@ struct Path {
     uint16_t state;
     float cost;
 };
+// Only pass one records a trace: at most 256 parents and 32 symbols.
 struct Trace {
-    uint16_t parent;
-    uint16_t symbol;
+    uint16_t packed;
+    __device__ Trace(uint16_t parent, uint16_t symbol)
+        : packed(uint16_t(parent | (symbol << 8))) {}
+    __device__ int parent() const { return packed & 255; }
+    __device__ uint8_t symbol() const { return uint8_t(packed >> 8); }
 };
+static_assert(kMaxBeam <= 256 && kMaxHtBits <= 8);
 struct TileStatus {
     int code;
     int pass;
@@ -98,16 +109,16 @@ struct DeviceStorage {
     float tiles[kBatch * kLength];
     uint8_t codes[kBatch * kLength];
     TileStatus status[kBatch];
+    unsigned next_tile;
     alignas(Path) uint8_t workspace[kWorkspaceBytes];
 };
-static_assert(sizeof(Path) == 8 && sizeof(Trace) == 4);
+static_assert(sizeof(Path) == 8 && sizeof(Trace) == 2);
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 // One persistent allocation: 128 MiB arena plus codebook/I/O for kBatch tiles.
-// Per-slot layout uses 20*histories + 1024*beam bytes, all naturally aligned.
-// Slots: HT3 beam256: 315; HT3 beam128: 455; HT4 beam256: 390; HT4 beam128: 615.
+// Per-slot layout uses 28*histories + 512*beam bytes, all naturally aligned.
 // Changing bits/beam only reinterprets this arena after the preceding sync.
 static_assert(sizeof(DeviceStorage) == kStates * 4 + size_t(kBatch) * kLength * 5
-              + size_t(kBatch) * sizeof(TileStatus) + kWorkspaceBytes);
+              + size_t(kBatch) * sizeof(TileStatus) + sizeof(unsigned) + kWorkspaceBytes);
 static_assert(kWorkspaceBytes / tile_workspace_bytes(3, kMaxBeam) >= 256);
 // HT2 histories are larger (65536>>2); still need at least one concurrent tile slot.
 static_assert(kWorkspaceBytes / tile_workspace_bytes(2, kMaxBeam) >= 1);
@@ -121,7 +132,7 @@ constexpr int kDecodeBlocks = 256;
 constexpr int kDecodeValues = kDecodeBlocks * 128 * 128;
 struct DecodeStorage {
     float codebook[kStates];
-    uint8_t payload[kDecodeValues]; // HT4 paired is the largest input: 1 B/value.
+    uint8_t payload[kDecodeValues]; // Paired HT5 reaches this limit before the output fills.
     uint16_t scales[kDecodeValues / 128];
     float su[kDecodeBlocks * 128];
     float sv[kDecodeBlocks * 128];
@@ -235,8 +246,11 @@ __global__ __launch_bounds__(kThreads) void decode_row_axis(
         } else {
             // Independent verifier mapping: address the circular 16-bit state
             // directly, rather than using the encoder's symbol decoder.
-            const int tile = ((row / 128) * (cols / 16) + col / 16) * row_tiles
-                + (row % 128) / 16 + tile_offset;
+            // A negative offset requests both projections in gate/up order.
+            const int band = tile_offset < 0 ? row / 256 : row / 128;
+            const int offset = tile_offset < 0 ? (row / 128 % 2) * 8 : tile_offset;
+            const int tile = (band * (cols / 16) + col / 16) * row_tiles
+                + (row % 128) / 16 + offset;
             const int value = (col % 16 / 8) * 128 + (row % 16) * 8 + col % 8;
             const int start = (Bits * (value + 1) + 256 * Bits - 16) % (256 * Bits);
             const int word = start / 32;
@@ -558,27 +572,43 @@ template<int Bits> struct BlockState {
     static constexpr int histories = kStates >> Bits;
     static constexpr int groups = histories >> Bits;
     Path active[kMaxBeam];
-    // Per-group parent lists: head[group] -> active index -> next[index].
-    // List order is arbitrary; expansion's result does not depend on it.
-    unsigned head[groups]; // 32-bit: CUDA has no 16-bit atomicExch.
-    uint16_t next[kMaxBeam];
-    uint16_t ordered_groups[groups];
-    unsigned touched[(groups + 31) / 32];
+    // HT5: one bit per possible high state in the group, with a direct
+    // state-to-active map. Other widths retain sparse linked lists.
+    unsigned head[groups];
+    uint8_t parent_index[Bits == 5 ? histories : 1];
+    uint16_t next[Bits == 5 ? 1 : kMaxBeam];
+    uint16_t ordered_groups[Bits == 5 ? 1 : groups];
+    unsigned touched[Bits == 5 ? 1 : (groups + 31) / 32];
     unsigned warp_sums[kThreads / 32];
-    WarpSelect select;
-    unsigned histogram[256];
+    // These phases never overlap. Read survivors into registers before
+    // replay reuses the same memory for exact selection.
+    union {
+        WarpSelect select;
+        unsigned histogram[2][256];
+        Path survivors[kMaxBeam];
+        uint8_t symbols[kLength];
+    };
     uint16_t exact_rank[kMaxBeam];
-    unsigned long long key_or;
-    unsigned long long key_and;
+    unsigned tile;
+    unsigned cost_or;
+    unsigned cost_and;
     int digit;
     int rank;
     int stop;
+    unsigned bin_size;
     int end;
     int count;
     int boundary;
+    // HT5 snapshots only reached parents and their group masks. A saved
+    // cost is readable exactly when its bit is set in saved_head.
+    uint16_t winner[Bits == 5 ? histories : 1];
+    float saved_cost[Bits == 5 ? histories : 1];
+    unsigned saved_head[Bits == 5 ? groups : 1];
+    int saved_mask, saved_value;
 };
 static_assert(sizeof(BlockState<3>) <= 14u * 1024u);
 static_assert(sizeof(BlockState<4>) <= 10u * 1024u);
+static_assert(sizeof(BlockState<5>) <= 24u * 1024u);
 
 __device__ __forceinline__ uint64_t key(const Path &p) {
     // Finite squared-error costs are nonnegative. Masking the sign treats
@@ -861,105 +891,107 @@ __device__ __noinline__ void select_prefix(Path *a, int nth, int size,
     __syncthreads();
 }
 
-// Stable top-k: candidates have unique (cost, history) keys, so the k smallest
-// form a unique set regardless of any permutation. A most-significant-digit
-// radix search finds the k-th key; the set is then compacted in history
-// order. This is NOT libstdc++'s nth_element order: the caller replays that
-// exact permutation whenever an order-dependent equal-cost decision arises.
-// Each warp owns a contiguous segment walked by interleaved lanes (coalesced),
-// and Cached > 0 keeps that many keys per lane in registers.
+// Expansion visits histories in ascending order. Radix-select only the
+// binary32 cost, then take the first remaining quota at the cutoff in that
+// same order. This implements (cost, history) without 64-bit keys or extra
+// radix passes over history bits. Exact nth_element replay still uses key().
 constexpr int kCachedKeys = 8;
+static_assert((kStates >> 5) == kCachedKeys * kThreads);
+
+__device__ __forceinline__ unsigned cost_key(float cost) {
+    return finite_cost(cost) ? __float_as_uint(cost) & 0x7fffffffU : ~0U;
+}
+
+// Warp zero scans eight adjacent logical bins per lane. Fold the lane
+// into the bank index so each of its eight loads visits 32 distinct banks.
+__host__ __device__ constexpr unsigned histogram_slot(unsigned bin) {
+    return bin ^ (bin >> 3);
+}
+
 template<int Bits, int Cached>
 __device__ __forceinline__ void select_set(const Path *candidates, int size, int count,
                                            BlockState<Bits> &shared, Trace *trace, bool record,
-                                           const uint64_t (&provided)[kCachedKeys]) {
-    static_assert(Cached == 0 || Cached == kCachedKeys, "cached keys come from expansion");
+                                           const unsigned (&keys)[kCachedKeys], bool keep_all = false) {
     constexpr int symbols = 1 << Bits;
     constexpr int warps = kThreads / 32;
-    constexpr int Slots = Cached > 0 ? Cached : 1;
     const int thread = int(threadIdx.x);
     const int lane = thread % warpSize;
     const int warp = thread / warpSize;
     const int segment_begin = size * warp / warps;
     const int segment_end = size * (warp + 1) / warps;
-    const int rounds = (segment_end - segment_begin + warpSize - 1) / warpSize;
-    auto load = [&](int index) -> uint64_t {
+    const int rounds = Cached ? Cached : (segment_end - segment_begin + warpSize - 1) / warpSize;
+    auto load = [&](int index) -> unsigned {
+        if constexpr (Cached) return keys[index];
         const int position = segment_begin + index * warpSize + lane;
-        if (position >= segment_end) return ~uint64_t(0);
-        // Expanded arrays keep non-finite (unreached) histories in place.
-        const Path candidate = candidates[position];
-        return finite_cost(candidate.cost) ? key(candidate) : ~uint64_t(0);
+        return position < segment_end ? cost_key(candidates[position].cost) : ~0U;
     };
-    uint64_t keys[Slots];
-    if (Cached > 0) {
-        #pragma unroll
-        for (int index = 0; index < Slots; ++index) keys[index] = provided[index];
-    }
-    // OR and AND over valid keys: their XOR marks every bit that differs
-    // between some pair, and all bits above the highest one are common.
-    uint64_t any_bits = 0;
-    uint64_t all_bits = ~uint64_t(0);
-    const int scans = Cached > 0 ? Slots : rounds;
+
+    unsigned any_bits = 0;
+    unsigned all_bits = ~0U;
     #pragma unroll
-    for (int index = 0; index < scans; ++index) {
-        const uint64_t value = Cached > 0 ? keys[index] : load(index);
-        if (value != ~uint64_t(0)) {
-            any_bits |= value;
-            all_bits &= value;
-        }
+    for (int index = 0; index < rounds; ++index) {
+        const unsigned value = load(index);
+        if (value != ~0U) any_bits |= value;
+        all_bits &= value;
     }
+#if __CUDA_ARCH__ >= 800
+    any_bits = __reduce_or_sync(0xffffffffU, any_bits);
+    all_bits = __reduce_and_sync(0xffffffffU, all_bits);
+#else
     for (int distance = warpSize / 2; distance > 0; distance /= 2) {
         any_bits |= __shfl_xor_sync(0xffffffffU, any_bits, distance);
         all_bits &= __shfl_xor_sync(0xffffffffU, all_bits, distance);
     }
+#endif
+    shared.histogram[0][thread] = 0;
     if (thread == 0) {
-        shared.key_or = 0;
-        shared.key_and = ~0ULL;
+        shared.cost_or = 0;
+        shared.cost_and = ~0U;
     }
     __syncthreads();
     if (lane == 0) {
-        atomicOr(&shared.key_or, (unsigned long long)any_bits);
-        atomicAnd(&shared.key_and, (unsigned long long)all_bits);
+        atomicOr(&shared.cost_or, any_bits);
+        atomicAnd(&shared.cost_and, all_bits);
     }
     __syncthreads();
-    // At least two unique valid keys guarantee a differing bit. Keys use 47
-    // bits, so the all-ones invalid marker never matches a selected prefix.
-    int shift = 64 - __clzll((long long)(shared.key_or ^ shared.key_and));
-    uint64_t high = shared.key_or >> shift;
-    int rank = count - 1;
-    while (shift > 0) {
+    // Equal costs need no histogram. The invalid marker has its sign bit
+    // set, so it cannot match even the shortest valid prefix.
+    int shift = keep_all ? 31 : 32 - __clz(shared.cost_or ^ shared.cost_and);
+    unsigned high = shared.cost_or >> shift;
+    unsigned rank = unsigned(count - 1);
+    int plane = 0;
+    bool full_bin = keep_all;
+    while (!full_bin && shift > 0) {
         const int width = shift < 8 ? shift : 8;
         shift -= width;
         const unsigned mask = (1U << width) - 1U;
-        shared.histogram[thread] = 0;
-        __syncthreads();
-        const int passes = Cached > 0 ? Slots : rounds;
+        // Clear the other plane while accumulating this digit. The rank
+        // publication barrier also orders the clear before the next digit.
+        unsigned *histogram = shared.histogram[plane];
+        plane ^= 1;
+        shared.histogram[plane][thread] = 0;
         #pragma unroll
-        for (int index = 0; index < passes; ++index) {
-            const uint64_t value = Cached > 0 ? keys[index] : load(index);
-            const bool valid = value != ~uint64_t(0) && (value >> (shift + width)) == high;
-            const unsigned digit = unsigned(value >> shift) & mask;
-            // Plain shared atomics: replaying same-bin conflicts is far
-            // cheaper than __match_any_sync aggregation (measured 2x per band).
-            if (valid) atomicAdd(&shared.histogram[digit], 1U);
+        for (int index = 0; index < rounds; ++index) {
+            const unsigned value = load(index);
+            if ((value >> (shift + width)) == high)
+                atomicAdd(&histogram[histogram_slot((value >> shift) & mask)], 1U);
         }
         __syncthreads();
         if (thread < warpSize) {
             // Eight bins per lane in ascending order; find the bin holding rank.
             unsigned local = 0;
-            for (int bin = lane * 8; bin < lane * 8 + 8; ++bin) local += shared.histogram[bin];
+            for (int bin = lane * 8; bin < lane * 8 + 8; ++bin) local += histogram[histogram_slot(bin)];
             const unsigned inclusive = warp_inclusive_sum(local);
             const unsigned exclusive = inclusive - local;
-            if (unsigned(rank) >= exclusive && unsigned(rank) < inclusive) {
+            if (rank >= exclusive && rank < inclusive) {
                 unsigned before_bin = exclusive;
                 for (int bin = lane * 8; bin < lane * 8 + 8; ++bin) {
-                    const unsigned here = shared.histogram[bin];
-                    if (unsigned(rank) < before_bin + here) {
+                    const unsigned here = histogram[histogram_slot(bin)];
+                    if (rank < before_bin + here) {
                         shared.digit = bin;
-                        shared.rank = rank - int(before_bin);
-                        // The rank'th key is this bin's largest: the whole
-                        // bin is selected, so lower digits cannot matter.
-                        shared.stop = unsigned(rank) - before_bin + 1U == here;
+                        shared.rank = int(rank - before_bin);
+                        shared.stop = rank - before_bin + 1U == here;
+                        shared.bin_size = here;
                         break;
                     }
                     before_bin += here;
@@ -967,40 +999,107 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
             }
         }
         __syncthreads();
-        high = (high << width) | uint64_t(shared.digit);
-        rank = shared.rank;
-        const bool stop = shared.stop;
-        __syncthreads();
-        if (stop) break;
+        high = (high << width) | unsigned(shared.digit);
+        rank = unsigned(shared.rank);
+        // The next accumulation barrier precedes any new digit/rank writes.
+        full_bin = shared.stop;
+        if constexpr (Bits == 5) {
+            if (!full_bin && shift && shared.bin_size <= 32) {
+                // The spare histogram is already empty. Gather only costs:
+                // equal-cost histories are still compacted in original order.
+                unsigned *small = shared.histogram[plane];
+                #pragma unroll
+                for (int i = 0; i < rounds; ++i) {
+                    const unsigned cost = load(i);
+                    if ((cost >> shift) == high) small[1 + atomicAdd(small, 1U)] = cost;
+                }
+                __syncthreads();
+                if (warp == 0) {
+                    unsigned cost = unsigned(lane) < shared.bin_size ? small[1 + lane] : ~0U;
+                    const unsigned original = cost;
+                    #pragma unroll
+                    for (int span = 2; span <= 32; span *= 2) {
+                        #pragma unroll
+                        for (int stride = span / 2; stride; stride /= 2) {
+                            const unsigned peer = __shfl_xor_sync(0xffffffffU, cost, stride);
+                            const bool upper = bool(lane & span) != bool(lane & stride);
+                            cost = upper ? max(cost, peer) : min(cost, peer);
+                        }
+                    }
+                    const unsigned cutoff = __shfl_sync(0xffffffffU, cost, rank);
+                    const unsigned less = __popc(__ballot_sync(0xffffffffU, original < cutoff));
+                    const unsigned through = __popc(__ballot_sync(0xffffffffU, original <= cutoff));
+                    if (lane == 0) {
+                        shared.digit = int(cutoff);
+                        shared.rank = int(rank - less);
+                        shared.stop = rank + 1 == through;
+                    }
+                }
+                __syncthreads();
+                high = unsigned(shared.digit);
+                rank = unsigned(shared.rank);
+                full_bin = shared.stop;
+                shift = 0;
+                break;
+            }
+        }
     }
-    // Selected: every valid key whose prefix above `shift` is <= high. The
-    // invalid marker's prefix exceeds any 47-bit key prefix.
-    auto chosen = [&](uint64_t value) { return (value >> shift) <= high; };
-    // Stable compaction: warp offsets from per-warp totals, ballot ranks inside.
-    unsigned selected = 0;
-    const int passes = Cached > 0 ? Slots : rounds;
+
+    // Packed counts: strictly lower prefixes in the low half, equal in the
+    // high half. Even HT2 has only 16384 histories, so no carry is possible.
+    const unsigned quota = rank + 1;
+    unsigned counts = 0;
     #pragma unroll
-    for (int index = 0; index < passes; ++index)
-        selected += chosen(Cached > 0 ? keys[index] : load(index));
+    for (int index = 0; index < rounds; ++index) {
+        const unsigned prefix = load(index) >> shift;
+        counts += full_bin ? unsigned(prefix <= high)
+                           : unsigned(prefix < high) | (unsigned(prefix == high) << 16);
+    }
+#if __CUDA_ARCH__ >= 800
+    counts = __reduce_add_sync(0xffffffffU, counts);
+#else
     for (int distance = warpSize / 2; distance > 0; distance /= 2)
-        selected += __shfl_xor_sync(0xffffffffU, selected, distance);
-    if (lane == 0) shared.warp_sums[warp] = selected;
+        counts += __shfl_xor_sync(0xffffffffU, counts, distance);
+#endif
+    if (lane == 0) shared.warp_sums[warp] = counts;
     __syncthreads();
-    unsigned slot = 0;
-    for (int other = 0; other < warp; ++other) slot += shared.warp_sums[other];
+    unsigned prior = 0;
+    for (int other = 0; other < warp; ++other) prior += shared.warp_sums[other];
     const unsigned earlier_lanes = (1U << lane) - 1U;
     #pragma unroll
-    for (int index = 0; index < passes; ++index) {
-        const uint64_t value = Cached > 0 ? keys[index] : load(index);
-        const bool keep = chosen(value);
-        const unsigned kept = __ballot_sync(0xffffffffU, keep);
-        if (keep) {
-            const Path candidate = candidates[segment_begin + index * warpSize + lane];
-            const unsigned target = slot + __popc(kept & earlier_lanes);
-            shared.active[target] = candidate;
-            if (record) trace[target] = {candidate.parent, uint16_t(candidate.state & (symbols - 1))};
+    for (int index = 0; index < rounds; ++index) {
+        const unsigned prefix = load(index) >> shift;
+        // Only a partially selected cost needs two ranks. The common case
+        // takes the entire cutoff bin and compacts a single ballot.
+        bool keep = prefix <= high;
+        unsigned target;
+        if (full_bin) {
+            const unsigned kept = __ballot_sync(0xffffffffU, keep);
+            target = prior + __popc(kept & earlier_lanes);
+            prior += __popc(kept);
+        } else {
+            const unsigned lower = __ballot_sync(0xffffffffU, prefix < high);
+            const unsigned equal = __ballot_sync(0xffffffffU, prefix == high);
+            const unsigned earlier_equal = (prior >> 16) + __popc(equal & earlier_lanes);
+            keep = prefix < high || (prefix == high && earlier_equal < quota);
+            target = (prior & 0xffffU) + __popc(lower & earlier_lanes) + min(earlier_equal, quota);
+            prior += __popc(lower) | (__popc(equal) << 16);
         }
-        slot += __popc(kept);
+        if (keep) {
+            const int position = segment_begin + index * warpSize + lane;
+            if constexpr (Bits == 5) {
+                // Position is history. Pass zero needs no parent plane, and
+                // pass one must retain the old active set until tie replay.
+                const Path path = {record ? shared.winner[position] : uint16_t(0),
+                                   uint16_t(position), __uint_as_float(load(index))};
+                if (record) shared.survivors[target] = path;
+                else shared.active[target] = path;
+            } else {
+                const Path candidate = candidates[position];
+                shared.active[target] = candidate;
+                if (record) trace[target] = {candidate.parent, uint16_t(candidate.state & (symbols - 1))};
+            }
+        }
     }
     __syncthreads();
 }
@@ -1082,13 +1181,15 @@ __device__ void exact_ranks(const TileWorkspace &workspace, const Path *saved, i
     __syncthreads();
 }
 
-// The standard HT codebook entry, as ht_codebook_value computes it: byte sum
-// of state*0x83dcd12d, an exact int->f32 conversion (|v| < 2^24), an exact
-// power-of-two scale, then binary16 RNE. Used only after the host has checked
-// that the supplied table equals this function bit for bit.
+// HT5 pk16 uses two independent wrapping 16-bit products. Both codebooks
+// finish with an exact integer conversion and scaling, then binary16 RNE.
+// Dispatch only after checking the entire caller table bit for bit.
+template<bool Pk16>
 __host__ __device__ __forceinline__ float standard_codebook(unsigned state) {
-    const unsigned hash = state * 0x83dcd12dU;
-#ifdef __CUDA_ARCH__
+    const unsigned hash = Pk16
+        ? ((state * 0x8d27U) & 0xffffU) | (state * 0xb27bU << 16)
+        : state * 0x83dcd12dU;
+#if __CUDA_ARCH__ >= 610
     const int sum = int(__dp4a(hash, 0x01010101U, 0U));
 #else
     const int sum = int((hash & 255) + ((hash >> 8) & 255) + ((hash >> 16) & 255) + (hash >> 24));
@@ -1097,12 +1198,100 @@ __host__ __device__ __forceinline__ float standard_codebook(unsigned state) {
     return __half2float(__float2half_rn(value));
 }
 
+// One thread per little-endian output word. A 32-bit window spans seven
+// or eight 5-bit symbols and never crosses the 256-symbol tile boundary.
+__host__ __device__ __forceinline__ uint32_t pack_ht5_word(const uint8_t *symbols, int word) {
+    const int first = word * 32 / 5;
+    const int skip = word * 32 % 5;
+    const int count = (skip + 32 + 4) / 5;
+    uint64_t bits = 0;
+    for (int i = 0; i < count; ++i) bits = (bits << 5) | symbols[first + i];
+    return uint32_t(bits >> (count * 5 - skip - 32));
+}
+// An active parent index occupies at most eight bits after the initial
+// expansion. Keep the tie flag separate from the cost and selection key.
+constexpr uint16_t kTiedParent = 0x8000;
+
+template<int Bits, bool Standard>
+__device__ __forceinline__ Path best_path(const BlockState<Bits> &shared, const float *cb,
+                                          float value, int group, int symbol, bool open,
+                                          bool initial, bool exact) {
+    constexpr int symbols = 1 << Bits;
+    Path best = {kMissing, uint16_t((group << Bits) | symbol), __int_as_float(0x7f800000)};
+    unsigned best_order = 0xffffffffU;
+    bool tied = false;
+    int high = 0;
+    unsigned remaining = Bits == 5 && open ? (initial ? ~0U : shared.head[group]) : 0;
+    int parent = open ? (initial ? group : int(shared.head[group])) : int(kMissing);
+    while (Bits == 5 ? remaining != 0 : parent != kMissing) {
+        int previous;
+        if constexpr (Bits == 5) {
+            previous = group | ((__ffs(remaining) - 1) << 6);
+            remaining &= remaining - 1;
+            parent = initial ? previous : shared.parent_index[previous];
+        } else {
+            previous = initial ? parent : int(shared.active[parent].state);
+        }
+        const float prior = initial ? 0.f : shared.active[parent].cost;
+        const int state = (previous << Bits) | symbol;
+        const float entry = Standard ? standard_codebook<Bits == 5>(unsigned(state)) : cb[state];
+        const float delta = __fsub_rn(value, entry);
+        const float cost = __fadd_rn(prior, __fmul_rn(delta, delta));
+        const unsigned order = exact ? shared.exact_rank[parent] : unsigned(parent);
+        if (cost < best.cost) {
+            best.cost = cost;
+            best.parent = uint16_t(parent);
+            best_order = order;
+            tied = false;
+        } else if (cost == best.cost) {
+            tied = true;
+            if (order < best_order) {
+                best.parent = uint16_t(parent);
+                best_order = order;
+            }
+        }
+        if constexpr (Bits != 5) {
+            if (initial) {
+                ++high;
+                parent = high < symbols ? (group | (high << (16 - 2 * Bits))) : int(kMissing);
+            } else {
+                parent = shared.next[parent];
+            }
+        }
+    }
+    if (tied && !initial && !exact && finite_cost(best.cost)) best.parent |= kTiedParent;
+    return best;
+}
+// Only the previous step's (cost, history) keys affect the permutation.
+// Rebuild those keys on a surviving tie, never the previous parent trace.
+template<bool Standard>
+__device__ __noinline__ void rebuild_ht5(const BlockState<5> &shared, const float *cb,
+                                         float value, Path *out) {
+    for (int h = int(threadIdx.x); h < BlockState<5>::histories; h += kThreads) {
+        float best = __int_as_float(0x7f800000);
+        const int group = h >> 5;
+        unsigned mask = (h & shared.saved_mask) == shared.saved_value ? shared.saved_head[group] : 0;
+        while (mask) {
+            const int parent = group | ((__ffs(mask) - 1) << 6);
+            mask &= mask - 1;
+            const unsigned state = (parent << 5) | (h & 31);
+            const float entry = Standard ? standard_codebook<true>(state) : cb[state];
+            const float delta = __fsub_rn(value, entry);
+            const float cost = __fadd_rn(shared.saved_cost[parent], __fmul_rn(delta, delta));
+            if (cost < best) best = cost;
+        }
+        out[h] = {0, uint16_t(h), best};
+    }
+    __syncthreads();
+}
+
 // One complete two-pass tile search. Every early return is block-uniform.
 // The workspace slot belongs to the calling block, not to the tile: a
 // persistent block reuses it serially for each tile it owns.
-template<int Bits, bool Standard>
-__device__ void encode_tile(DeviceStorage *storage, const float *tiles, int width, int tile, int slot,
-                            BlockState<Bits> &shared) {
+template<int Bits, bool Standard, int Beam>
+__device__ void encode_tile(DeviceStorage *storage, const float *tiles, int requested_width, int tile, int slot,
+                            BlockState<Bits> &shared, bool packed) {
+    const int width = Beam ? Beam : requested_width;
     constexpr int symbols = 1 << Bits;
     constexpr int histories = kStates >> Bits;
     constexpr int groups = histories >> Bits;
@@ -1113,7 +1302,8 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
     const float *cb = storage->codebook;
     const TileWorkspace workspace = tile_workspace(
         storage->workspace + size_t(slot) * tile_workspace_bytes(Bits, width), histories);
-    for (int group = thread; group < groups; group += kThreads) shared.head[group] = kMissing;
+    for (int group = thread; group < groups; group += kThreads)
+        shared.head[group] = Bits == 5 ? 0 : kMissing;
     if (thread == 0) {
         storage->status[tile] = {0, 0, 0};
         shared.boundary = 0;
@@ -1134,31 +1324,41 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
         __syncthreads();
         for (int t = 0; t < kLength; ++t) {
             const bool initial = pass == 0 && t == 0;
-            for (int word = thread; word < group_words; word += kThreads)
-                shared.touched[word] = initial ? 0xffffffffU : 0;
-            __syncthreads();
+            if constexpr (Bits != 5) {
+                for (int word = thread; word < group_words; word += kThreads)
+                    shared.touched[word] = initial ? 0xffffffffU : 0;
+                __syncthreads();
+            }
             if (!initial && thread < shared.count) {
                 const int state = shared.active[thread].state;
                 const int group = state & (groups - 1);
-                shared.next[thread] = uint16_t(atomicExch(&shared.head[group], unsigned(thread)));
-                atomicOr(&shared.touched[group >> 5], 1U << (group & 31));
+                if constexpr (Bits == 5) {
+                    shared.parent_index[state] = uint8_t(thread);
+                    atomicOr(&shared.head[group], 1U << (state >> 6));
+                } else {
+                    shared.next[thread] = uint16_t(atomicExch(&shared.head[group], unsigned(thread)));
+                    atomicOr(&shared.touched[group >> 5], 1U << (group & 31));
+                }
             }
             __syncthreads();
 
-            // Compact touched groups in ascending order before expansion.
-            // Contiguous per-lane spans plus the prefix scan preserve the
-            // CPU's ascending history gather, including sparse groups.
-            const int group_begin = groups * thread / kThreads;
-            const int group_end = groups * (thread + 1) / kThreads;
-            unsigned touched = 0;
-            for (int group = group_begin; group < group_end; ++group)
-                touched += (shared.touched[group >> 5] >> (group & 31)) & 1U;
-            const Prefix group_ranks = prefix_sum(touched, shared.warp_sums);
-            unsigned group_slot = group_ranks.offset;
-            for (int group = group_begin; group < group_end; ++group)
-                if ((shared.touched[group >> 5] >> (group & 31)) & 1U)
-                    shared.ordered_groups[group_slot++] = uint16_t(group);
-            __syncthreads();
+            // HT5 maps each warp directly to a complete group, including
+            // empty groups. No touched bitset, prefix scan or indirect gather.
+            unsigned group_count = groups;
+            if constexpr (Bits != 5) {
+                const int group_begin = groups * thread / kThreads;
+                const int group_end = groups * (thread + 1) / kThreads;
+                unsigned touched = 0;
+                for (int group = group_begin; group < group_end; ++group)
+                    touched += (shared.touched[group >> 5] >> (group & 31)) & 1U;
+                const Prefix group_ranks = prefix_sum(touched, shared.warp_sums);
+                group_count = group_ranks.total;
+                unsigned group_slot = group_ranks.offset;
+                for (int group = group_begin; group < group_end; ++group)
+                    if ((shared.touched[group >> 5] >> (group & 31)) & 1U)
+                        shared.ordered_groups[group_slot++] = uint16_t(group);
+                __syncthreads();
+            }
 
             int closure_mask = 0;
             int closure_value = 0;
@@ -1168,7 +1368,7 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
                 if (closure_mask > symbols - 1) closure_mask = symbols - 1;
                 closure_value = (shared.boundary >> shift) & closure_mask;
             }
-            const int expanded_count = int(group_ranks.total) * symbols;
+            const int expanded_count = int(group_count) * symbols;
             // Each warp owns one contiguous segment; its lanes walk it
             // interleaved. Adjacent lanes then share a group (broadcast
             // parent reads) and touch adjacent codebook/expanded entries,
@@ -1180,98 +1380,63 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
             const int segment_end = expanded_count * (warp + 1) / warps;
             const float value = x[t];
             unsigned finite = 0;
-            uint64_t keys[kCachedKeys];
-            // Fast pass: break equal costs by fast position and only flag
-            // them. Without a minimal-cost tie, the winner is independent of
-            // active order. With one, replay the exact order and redo it.
-            for (int exact = 0; exact < 2; ++exact) {
+            unsigned keys[kCachedKeys];
+            // Pass zero needs only costs and the final boundary, never a
+            // parent trace. In pass one the fast order is already exact if
+            // the preceding step did not prune.
+            const int parent_count = shared.count;
+            const bool need_order = pass == 1 && parent_count < previous_available;
+            for (int exact = 0; exact < (Bits == 5 ? 1 : 2); ++exact) {
                 int tied = 0;
                 finite = 0;
                 // Same warp-segment/lane mapping as select_set: round i of
                 // this lane is select_set's cached key i, kept in registers.
                 auto expand = [&](int position) -> Path {
-                    const int group = shared.ordered_groups[position >> Bits];
+                    const int group = Bits == 5 ? position >> Bits : shared.ordered_groups[position >> Bits];
                     const int symbol = position & (symbols - 1);
-                    const int history = (group << Bits) | symbol;
-                    Path best = {kMissing, uint16_t(history), __int_as_float(0x7f800000)};
-                    unsigned best_order = 0xffffffffU;
-                    bool best_tied = false;
-                    // HT3's first closing symbol constrains only its low bit;
-                    // its other two bits remain free. Subsequent symbols are
-                    // fully fixed, just as d += mask+1 in the CPU loop.
-                    // Initial: all histories of the group are parents with zero
-                    // cost; the parent index is the history itself. Later:
-                    // walk only this group's actual parents.
                     const bool open = (symbol & closure_mask) == closure_value;
-                    int high = 0;
-                    int parent = open ? (initial ? group : int(shared.head[group])) : int(kMissing);
-                    while (parent != kMissing) {
-                        {
-                            const int previous = initial ? parent : int(shared.active[parent].state);
-                            const float prior = initial ? 0.f : shared.active[parent].cost;
-                            const int state = (previous << Bits) | symbol;
-                            const float entry = Standard ? standard_codebook(unsigned(state)) : cb[state];
-                            const float delta = __fsub_rn(value, entry);
-                            const float squared = __fmul_rn(delta, delta);
-                            const float cost = __fadd_rn(prior, squared);
-                            // The CPU visits parents in active order with a
-                            // strict update: minimum cost, then lowest order.
-                            const unsigned order = exact ? shared.exact_rank[parent] : unsigned(parent);
-                            if (cost < best.cost) {
-                                best.cost = cost;
-                                best.parent = uint16_t(parent);
-                                best_order = order;
-                                best_tied = false;
-                            } else if (cost == best.cost) {
-                                best_tied = true;
-                                if (order < best_order) {
-                                    best.parent = uint16_t(parent);
-                                    best_order = order;
-                                }
-                            }
-                        }
-                        if (initial) {
-                            ++high;
-                            parent = high < symbols ? (group | (high << (16 - 2 * Bits))) : int(kMissing);
-                        } else {
-                            parent = shared.next[parent];
-                        }
+                    Path best = best_path<Bits, Standard>(shared, cb, value, group, symbol,
+                                                          open, initial, exact != 0);
+                    if constexpr (Bits == 5) {
+                        if (pass == 1) shared.winner[position] = best.parent;
+                    } else {
+                        tied |= (best.parent & kTiedParent) && finite_cost(best.cost);
+                        best.parent &= ~kTiedParent;
+                        current[position] = best;
                     }
-                    current[position] = best;
                     finite += finite_cost(best.cost);
-                    // Initial parents are in exact (identity) order already.
-                    tied |= best_tied && !initial && finite_cost(best.cost);
                     return best;
                 };
                 #pragma unroll
                 for (int round = 0; round < kCachedKeys; ++round) {
                     const int position = segment_begin + lane + round * warpSize;
-                    keys[round] = ~uint64_t(0);
-                    if (position < segment_end) {
-                        const Path best = expand(position);
-                        if (finite_cost(best.cost)) keys[round] = key(best);
-                    }
+                    keys[round] = position < segment_end ? cost_key(expand(position).cost) : ~0U;
                 }
                 for (int position = segment_begin + lane + kCachedKeys * warpSize; position < segment_end;
                      position += warpSize)
                     expand(position);
-                if (exact || !__syncthreads_or(tied)) break;
+                if (Bits == 5 || exact || !need_order || !__syncthreads_or(tied)) break;
                 exact_ranks<Bits>(workspace, previous, previous_size, workspace.expanded,
                                   previous_available, shared.count, shared);
             }
+
+#if __CUDA_ARCH__ >= 800
+            finite = __reduce_add_sync(0xffffffffU, finite);
+#else
             for (int distance = warpSize / 2; distance > 0; distance /= 2)
                 finite += __shfl_xor_sync(0xffffffffU, finite, distance);
+#endif
             if (lane == 0) shared.warp_sums[warp] = finite;
             __syncthreads();
             unsigned available_total = 0;
             for (int other = 0; other < warps; ++other) available_total += shared.warp_sums[other];
-            // No compaction: selection reads the expanded array directly and
-            // skips unreached histories, which keeps ascending history order.
-            // Remove the old position map before overwriting active. Only
-            // touched entries need clearing, not all H entries every step.
-            if (!initial && thread < shared.count)
-                shared.head[shared.active[thread].state & (groups - 1)] = kMissing;
-            __syncthreads();
+            // HT5 retains the parent lists until survivor tie resolution.
+            if constexpr (Bits != 5) {
+                if (!initial)
+                    for (unsigned slot = thread; slot < group_count; slot += kThreads)
+                        shared.head[shared.ordered_groups[slot]] = kMissing;
+                __syncthreads();
+            }
             const int available = int(available_total);
             if (available == 0) {
                 if (thread == 0) storage->status[tile] = {1, pass, t};
@@ -1279,8 +1444,54 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
             }
             const int count = width < available ? width : available;
             Trace *trace = workspace.trace + t * width;
-            if (count < available) {
-                // Register-cached keys cover every steady-state beam<=128 step.
+            if constexpr (Bits == 5) {
+                select_set<Bits, kCachedKeys>(current, expanded_count, count, shared, trace,
+                                              pass == 1, keys, count == available);
+                if (pass == 1) {
+                    Path survivor{};
+                    if (thread < count) survivor = shared.survivors[thread];
+                    const bool tied = need_order && (survivor.parent & kTiedParent);
+                    // All lanes have copied survivors before replay reuses
+                    // the union. Discarded ties never trigger nth_element.
+                    if (__syncthreads_or(tied)) {
+                        rebuild_ht5<Standard>(shared, cb, x[t - 1], previous);
+                        exact_ranks<Bits>(workspace, previous, previous_size, workspace.expanded,
+                                          previous_available, parent_count, shared);
+                        if (tied) {
+                            const int history = survivor.state;
+                            survivor = best_path<Bits, Standard>(shared, cb, value, history >> Bits,
+                                history & (symbols - 1), true, false, true);
+                        }
+                        __syncthreads(); // done reading old active and head
+                    }
+                    if (count < available) {
+                        if (thread < parent_count) {
+                            const Path parent = shared.active[thread];
+                            shared.saved_cost[parent.state] = parent.cost;
+                        }
+                        if (thread < groups) shared.saved_head[thread] = shared.head[thread];
+                        if (thread == 0) {
+                            shared.saved_mask = closure_mask;
+                            shared.saved_value = closure_value;
+                        }
+                    }
+                    if (thread < count) {
+                        survivor.parent &= ~kTiedParent;
+                        shared.active[thread] = survivor;
+                        trace[thread] = {survivor.parent, uint16_t(survivor.state & (symbols - 1))};
+                    }
+                }
+                // The last step has no successor to trigger lazy replay.
+                if (t == kLength - 1 && count < available) {
+                    #pragma unroll
+                    for (int round = 0; round < kCachedKeys; ++round) {
+                        const int position = segment_begin + lane + round * warpSize;
+                        current[position] = {0, uint16_t(position), __uint_as_float(keys[round])};
+                    }
+                }
+                if (thread < groups) shared.head[thread] = 0;
+            } else if (count < available) {
+                // Steady-state HT2–4 beams <=128 fit in the register cache.
                 if (expanded_count <= kCachedKeys * kThreads)
                     select_set<Bits, kCachedKeys>(current, expanded_count, count, shared, trace, pass == 1, keys);
                 else
@@ -1337,27 +1548,39 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
             } else {
                 for (int t = kLength - 1; t >= 0; --t) {
                     const Trace back = workspace.trace[t * width + end];
-                    storage->codes[tile * kLength + t] = uint8_t(back.symbol);
-                    end = back.parent;
+                    if (Bits == 5 && packed) shared.symbols[t] = back.symbol();
+                    else storage->codes[tile * kLength + t] = back.symbol();
+                    end = back.parent();
                 }
             }
         }
         __syncthreads();
     }
+    if (Bits == 5 && packed && threadIdx.x < 40) {
+        const uint32_t word = pack_ht5_word(shared.symbols, int(threadIdx.x));
+        memcpy(storage->codes + tile * 160 + 4 * threadIdx.x, &word, sizeof(word));
+    }
 }
 
-// Persistent grid: launch only as many blocks as are co-resident (and have
-// workspace slots); each strides over the batch. Every tile still runs the
-// identical search, so this changes scheduling, never encoded bytes. It
-// removes the partially filled second wave of a one-block-per-tile launch.
-// Four blocks per SM (<= 64 registers) measured fastest on the RTX 4090
-// Laptop for HT3 and HT4 at beam 128; fewer registers spill into latency.
-template<int Bits, bool Standard>
-__global__ __launch_bounds__(kThreads, 4) void encode_tiles(DeviceStorage *storage, const float *tiles, int width, int count) {
+// Persistent blocks own workspace slots. HT5 claims another tile as soon
+// as one finishes, so costly tie replays cannot stall a whole static stripe.
+// The first wave needs no atomics. Tile indices still determine all outputs.
+template<int Bits, bool Standard, int Beam = 0>
+__global__ __launch_bounds__(kThreads, 4) void encode_tiles(
+    DeviceStorage *storage, const float *tiles, int width, int count, bool packed) {
     __shared__ BlockState<Bits> shared;
-    for (int tile = int(blockIdx.x); tile < count; tile += int(gridDim.x)) {
-        encode_tile<Bits, Standard>(storage, tiles, width, tile, int(blockIdx.x), shared);
-        __syncthreads();
+    int tile = int(blockIdx.x);
+    while (tile < count) {
+        encode_tile<Bits, Standard, Beam>(storage, tiles, width, tile, int(blockIdx.x), shared, packed);
+        if constexpr (Bits == 5) {
+            if (count <= int(gridDim.x)) return;
+            if (threadIdx.x == 0) shared.tile = gridDim.x + atomicAdd(&storage->next_tile, 1U);
+            __syncthreads();
+            tile = int(shared.tile);
+        } else {
+            tile += int(gridDim.x);
+            __syncthreads();
+        }
     }
 }
 
@@ -1381,11 +1604,130 @@ void append_cuda_failure(cudaError_t error, const char *operation) {
                       operation, cudaGetErrorString(error), int(error));
 }
 
+// The host snapshot belongs to one device buffer, not to a tensor or
+// caller pointer. Compare raw bytes so even changes of zero sign propagate.
+struct RotationSnapshot {
+    float data[kDecodeBlocks * 128];
+    size_t count = 0;
+
+    bool update(const float *input, size_t n) {
+        if (count == n && !std::memcmp(data, input, n * sizeof(float))) return false;
+        std::memcpy(data, input, n * sizeof(float));
+        count = n;
+        return true;
+    }
+};
+
+struct DecodeRotations {
+    RotationSnapshot su, sv;
+
+    cudaError_t upload(DecodeStorage *device, const float *input, size_t inputs,
+                       const float *output, size_t rows, cudaStream_t stream) {
+        cudaError_t error = cudaSuccess;
+        if (su.update(input, inputs))
+            error = cudaMemcpyAsync(device->su, su.data, inputs * sizeof(float), cudaMemcpyHostToDevice, stream);
+        if (error == cudaSuccess && sv.update(output, rows))
+            error = cudaMemcpyAsync(device->sv, sv.data, rows * sizeof(float), cudaMemcpyHostToDevice, stream);
+        return error;
+    }
+
+    void invalidate() { su.count = sv.count = 0; }
+};
+
+// Each in-flight paired decode owns pinned input and output until its
+// completion event fires. The first lane reuses the ordinary decoder.
+struct PairStaging {
+    uint8_t payload[kDecodeValues];
+    DecodeRotations rotations;
+    float output[kDecodeValues];
+};
+
+struct PairPipeline {
+    DecodeStorage *extra = nullptr;
+    PairStaging *host[2] = {};
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ready[2] = {};
+    bool extra_table_valid = false;
+    bool unavailable = false;
+
+    void release() {
+        if (stream) cudaStreamSynchronize(stream);
+        for (int i = 0; i < 2; ++i) {
+            if (ready[i]) cudaEventDestroy(ready[i]);
+            if (host[i]) cudaFreeHost(host[i]);
+        }
+        if (extra) cudaFree(extra);
+        if (stream) cudaStreamDestroy(stream);
+        *this = {};
+    }
+
+    int ensure() {
+        if (extra || unavailable) return 0;
+        cudaError_t error = cudaMalloc(reinterpret_cast<void **>(&extra), sizeof(DecodeStorage));
+        for (int i = 0; i < 2 && error == cudaSuccess; ++i) {
+            error = cudaHostAlloc(reinterpret_cast<void **>(&host[i]), sizeof(PairStaging), cudaHostAllocDefault);
+            if (error == cudaSuccess) {
+                new (host[i]) PairStaging;
+                error = cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming);
+            }
+        }
+        int least = 0, greatest = 0;
+        if (error == cudaSuccess) error = cudaDeviceGetStreamPriorityRange(&least, &greatest);
+        if (error == cudaSuccess) error = cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, least);
+        if (error == cudaSuccess) return 0;
+        release();
+        // Optional buffering must not raise the minimum device or pinned RAM.
+        unavailable = error == cudaErrorMemoryAllocation;
+        return unavailable ? 0 : cuda_failure(error, "initialize paired CUDA transfer pipeline");
+    }
+};
+
+// Reserve the original single-stream path (including the converter's 8M
+// rotated values) before admitting optional buffers. Count both rotation
+// lanes even on the first request: they can grow concurrently.
+struct VramBudget {
+    static constexpr size_t MiB = 1024 * 1024;
+    static constexpr size_t base = sizeof(DeviceStorage) + sizeof(I4rStorage)
+        + sizeof(Q4Storage) + sizeof(DecodeStorage) + (size_t(1) << 23) * sizeof(float);
+    size_t bytes = 0;
+
+    bool configure(const char *setting, size_t free_bytes, size_t total_bytes) {
+        size_t limit = 1024;
+        if (setting) {
+            if (!*setting) return false;
+            limit = 0;
+            for (; *setting; ++setting) {
+                if (*setting < '0' || *setting > '9') return false;
+                const size_t digit = size_t(*setting - '0');
+                if (limit > (std::numeric_limits<size_t>::max() / MiB - digit) / 10) return false;
+                limit = limit * 10 + digit;
+            }
+        }
+        const size_t reserve = total_bytes / 10 > 256 * MiB ? total_bytes / 10 : 256 * MiB;
+        const size_t available = free_bytes > reserve ? free_bytes - reserve : 0;
+        bytes = available < limit * MiB ? available : limit * MiB;
+        return true;
+    }
+
+    bool paired_decode() const { return bytes >= base + sizeof(DecodeStorage); }
+
+    bool paired_rotation(size_t values) const {
+        constexpr size_t fixed = base + sizeof(DecodeStorage) + 2 * sizeof(I4rStorage);
+        return bytes >= fixed && values <= (bytes - fixed) / (2 * sizeof(float));
+    }
+};
+
+// Internal only: optional allocation failed before any work was submitted.
+constexpr int kUseSerialRotation = 1;
+
 struct Context {
     std::mutex mutex;
+    VramBudget budget;
     cudaStream_t stream = nullptr;
     DeviceStorage *storage = nullptr;
     DecodeStorage *decode_storage = nullptr;
+    PairPipeline pairs;
+    DecodeRotations single_rotations;
     I4rStorage *i4r_storage = nullptr;
     Q4Storage *q4_storage = nullptr;
     float *ht_tiles = nullptr; // Rotated tiles of one GPU-rotated HT call (grow-only).
@@ -1399,8 +1741,10 @@ struct Context {
     bool codebook_valid = false;
     bool decode_codebook_valid = false;
     int multiprocessors = 0;
-    int resident_ht[3][2] = {}; // Co-resident blocks: [bits-2][standard codebook] for bits 2/3/4.
-    bool standard_codebook_cached = false; // cached_codebook is the standard table.
+    // Occupancy belongs to a kernel image, including the fixed-beam variant.
+    int resident_ht[kMaxHtBits - kMinHtBits + 1][2][2] = {};
+    bool standard_codebook_cached = false;
+    bool pk16_codebook_cached = false;
 
     int initialize() {
         if (stream) return 0;
@@ -1425,13 +1769,18 @@ struct Context {
             {reinterpret_cast<const void *>(encode_tiles<2, false>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<3, false>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<4, false>), kThreads},
+            {reinterpret_cast<const void *>(encode_tiles<5, false>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<2, true>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<3, true>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<4, true>), kThreads},
+            {reinterpret_cast<const void *>(encode_tiles<5, true>), kThreads},
+            {reinterpret_cast<const void *>(encode_tiles<5, false, 128>), kThreads},
+            {reinterpret_cast<const void *>(encode_tiles<5, true, 128>), kThreads},
             {reinterpret_cast<const void *>(decode_row_axis<0>), kThreads},
             {reinterpret_cast<const void *>(decode_row_axis<2>), kThreads},
             {reinterpret_cast<const void *>(decode_row_axis<3>), kThreads},
             {reinterpret_cast<const void *>(decode_row_axis<4>), kThreads},
+            {reinterpret_cast<const void *>(decode_row_axis<5>), kThreads},
             {reinterpret_cast<const void *>(decode_column_axis), kThreads},
             {reinterpret_cast<const void *>(i4r_forward_rows), kThreads},
             {reinterpret_cast<const void *>(i4r_forward_columns), kThreads},
@@ -1452,6 +1801,13 @@ struct Context {
                 || attributes.sharedSizeBytes > properties.sharedMemPerBlock)
                 return fail(-2, "compiled CUDA kernel exceeds device 0's thread/shared-memory limits");
         }
+        // Device 0 is selected here. Sample once per stream, not in the
+        // hot loop, where querying free memory can stall concurrent work.
+        size_t free_bytes = 0, total_bytes = 0;
+        error = cudaMemGetInfo(&free_bytes, &total_bytes);
+        if (error != cudaSuccess) return cuda_failure(error, "query CUDA memory budget");
+        if (!budget.configure(std::getenv("HGN_CUDA_VRAM_MIB"), free_bytes, total_bytes))
+            return fail(-1, "HGN_CUDA_VRAM_MIB must be a nonnegative integer in MiB");
         int least_priority = 0;
         int greatest_priority = 0;
         error = cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority);
@@ -1481,11 +1837,15 @@ struct Context {
         return 0;
     }
 
-    int ensure_i4r_encoder() {
+    int ensure_i4r_encoder(bool optional = false) {
         if (i4r_storage) return 0;
         const cudaError_t error = cudaMalloc(reinterpret_cast<void **>(&i4r_storage), sizeof(I4rStorage));
         if (error != cudaSuccess) {
             i4r_storage = nullptr;
+            if (optional && error == cudaErrorMemoryAllocation) {
+                budget.bytes = 0; // Do not retry this allocation on every expert.
+                return kUseSerialRotation;
+            }
             return cuda_failure(error, "allocate bounded 52,756,488-byte CUDA I4R workspace");
         }
         return 0;
@@ -1509,6 +1869,7 @@ struct Context {
         if (cudaGetDevice(&previous) != cudaSuccess) return;
         if (previous != 0 && cudaSetDevice(0) != cudaSuccess) return;
         if (stream) cudaStreamSynchronize(stream);
+        pairs.release();
         if (storage) cudaFree(storage);
         if (decode_storage) cudaFree(decode_storage);
         if (i4r_storage) cudaFree(i4r_storage);
@@ -1536,11 +1897,10 @@ int check_host_rounding() {
     return 0;
 }
 
-template<class Operation> int with_context(Operation operation) {
+template<class Operation> int with_context(Operation operation, Context &state = context()) {
     try {
         const int rounding = check_host_rounding();
         if (rounding != 0) return rounding;
-        Context &state = context();
         std::lock_guard<std::mutex> lock(state.mutex);
         if (!state.stream) {
             int devices = 0;
@@ -1566,6 +1926,14 @@ template<class Operation> int with_context(Operation operation) {
             // caller-owned buffer. Never trust a partially uploaded cache.
             state.codebook_valid = false;
             state.decode_codebook_valid = false;
+            state.pairs.extra_table_valid = false;
+            state.single_rotations.invalidate();
+            for (PairStaging *host : state.pairs.host)
+                if (host) host->rotations.invalidate();
+            if (state.pairs.stream) {
+                error = cudaStreamSynchronize(state.pairs.stream);
+                if (error != cudaSuccess) append_cuda_failure(error, "drain failed paired decode");
+            }
             error = cudaStreamSynchronize(state.stream);
             if (error != cudaSuccess) append_cuda_failure(error, "drain failed CUDA operation");
         }
@@ -1604,27 +1972,36 @@ int encode(Context &state, const float *tiles, const float *codebook,
                                                codebook_bytes, cudaMemcpyHostToDevice, state.stream);
         if (error != cudaSuccess) return cuda_failure(error, "upload CUDA codebook");
         state.codebook_valid = true;
-        bool standard = true;
-        for (unsigned entry = 0; entry < unsigned(kStates) && standard; ++entry) {
-            const float expected = standard_codebook(entry);
-            standard = std::memcmp(&expected, &state.cached_codebook[entry], sizeof(float)) == 0;
-        }
-        state.standard_codebook_cached = standard;
+        auto matches = [&](auto generate) {
+            for (unsigned entry = 0; entry < unsigned(kStates); ++entry) {
+                const float expected = generate(entry);
+                if (std::memcmp(&expected, &state.cached_codebook[entry], sizeof(float)) != 0)
+                    return false;
+            }
+            return true;
+        };
+        state.standard_codebook_cached = matches(standard_codebook<false>);
+        state.pk16_codebook_cached = matches(standard_codebook<true>);
     }
     auto &status = state.tile_status;
     const size_t total = size_t(count);
-    // A bit-identical standard table lets the kernel compute entries instead
-    // of loading them; any other table uses the uploaded copy.
-    const bool standard = state.standard_codebook_cached;
+    const bool standard = bits == 5 ? state.pk16_codebook_cached : state.standard_codebook_cached;
+    const bool fixed = bits == 5 && beam == 128;
     const void *kernel = bits == 2
         ? (standard ? reinterpret_cast<const void *>(encode_tiles<2, true>)
                     : reinterpret_cast<const void *>(encode_tiles<2, false>))
         : bits == 3
         ? (standard ? reinterpret_cast<const void *>(encode_tiles<3, true>)
                     : reinterpret_cast<const void *>(encode_tiles<3, false>))
-        : (standard ? reinterpret_cast<const void *>(encode_tiles<4, true>)
-                    : reinterpret_cast<const void *>(encode_tiles<4, false>));
-    int &resident = state.resident_ht[bits - 2][standard];
+        : bits == 4
+        ? (standard ? reinterpret_cast<const void *>(encode_tiles<4, true>)
+                    : reinterpret_cast<const void *>(encode_tiles<4, false>))
+        : fixed
+        ? (standard ? reinterpret_cast<const void *>(encode_tiles<5, true, 128>)
+                    : reinterpret_cast<const void *>(encode_tiles<5, false, 128>))
+        : (standard ? reinterpret_cast<const void *>(encode_tiles<5, true>)
+                    : reinterpret_cast<const void *>(encode_tiles<5, false>));
+    int &resident = state.resident_ht[bits - kMinHtBits][standard][fixed];
     if (resident == 0) {
         // Block state lives in shared memory; prefer the largest carveout so
         // shared capacity does not cap residency below the register limit.
@@ -1646,8 +2023,15 @@ int encode(Context &state, const float *tiles, const float *codebook,
         const unsigned grid = unsigned(size_t(batch) < grid_limit ? size_t(batch) : grid_limit);
         const size_t elements = size_t(batch) * kLength;
         const float *batch_tiles = device_tiles ? tiles + base * kLength : state.storage->tiles;
-        void *arguments[] = {&state.storage, &batch_tiles, &beam, &batch};
+        // Rotated HT5 calls return the wire payload. The raw tile API
+        // continues to return one symbol per byte for differential tests.
+        bool packed = device_tiles && bits == 5;
+        void *arguments[] = {&state.storage, &batch_tiles, &beam, &batch, &packed};
         cudaError_t error = cudaSuccess;
+        if (bits == 5 && grid < unsigned(batch)) {
+            error = cudaMemsetAsync(&state.storage->next_tile, 0, sizeof(unsigned), state.stream);
+            if (error != cudaSuccess) return cuda_failure(error, "reset CUDA HT5 tile queue");
+        }
         if (!device_tiles) {
             error = cudaMemcpyAsync(state.storage->tiles, tiles + base * kLength,
                                     elements * sizeof(float), cudaMemcpyHostToDevice, state.stream);
@@ -1661,9 +2045,10 @@ int encode(Context &state, const float *tiles, const float *codebook,
         error = cudaMemcpyAsync(status.data(), state.storage->status, size_t(batch) * sizeof(TileStatus),
                                cudaMemcpyDeviceToHost, state.stream);
         if (error != cudaSuccess) return cuda_failure(error, "download CUDA tile status");
-        error = cudaMemcpyAsync(codes + base * kLength, state.storage->codes, elements,
+        const size_t tile_bytes = packed ? 160 : kLength;
+        error = cudaMemcpyAsync(codes + base * tile_bytes, state.storage->codes, size_t(batch) * tile_bytes,
                                cudaMemcpyDeviceToHost, state.stream);
-        if (error != cudaSuccess) return cuda_failure(error, "download CUDA symbols");
+        if (error != cudaSuccess) return cuda_failure(error, "download CUDA HT output");
         error = cudaStreamSynchronize(state.stream);
         if (error != cudaSuccess) return cuda_failure(error, "complete CUDA beam-search batch");
         for (int tile = 0; tile < batch; ++tile) {
@@ -1832,11 +2217,12 @@ constexpr int kHtRotationOverflow = -6;
 int encode_ht_rows(Context &state, const float *const *sources, const float *su,
                    const float *const *svs, int parts, const float *codebook, uint8_t *symbols,
                    int bands, int cols, int beam, int bits) {
-    int allocation = state.ensure_i4r_encoder();
-    if (allocation == 0) allocation = state.ensure_encoder();
-    if (allocation != 0) return allocation;
+    const bool optional = &state != &context();
     const size_t full_cols = size_t(cols);
     const size_t values = size_t(parts) * size_t(bands) * 128 * full_cols;
+    if (optional && !state.budget.paired_rotation(values)) return kUseSerialRotation;
+    const int allocation = state.ensure_i4r_encoder(optional);
+    if (allocation != 0) return allocation;
     if (state.ht_tiles_capacity < values) {
         if (state.ht_tiles) {
             const cudaError_t error = cudaStreamSynchronize(state.stream);
@@ -1848,6 +2234,13 @@ int encode_ht_rows(Context &state, const float *const *sources, const float *su,
         const cudaError_t error = cudaMalloc(reinterpret_cast<void **>(&state.ht_tiles), values * sizeof(float));
         if (error != cudaSuccess) {
             state.ht_tiles = nullptr;
+            if (optional && error == cudaErrorMemoryAllocation) {
+                state.budget.bytes = 0;
+                const cudaError_t released = cudaFree(state.i4r_storage);
+                if (released != cudaSuccess) return cuda_failure(released, "release optional rotation scratch");
+                state.i4r_storage = nullptr;
+                return kUseSerialRotation;
+            }
             return cuda_failure(error, "allocate CUDA HT rotated tiles");
         }
         state.ht_tiles_capacity = values;
@@ -1903,7 +2296,12 @@ int encode_ht_rows(Context &state, const float *const *sources, const float *su,
     if (error != cudaSuccess) return cuda_failure(error, "complete CUDA HT rotation");
     if (state.i4r_status.rotation_overflow)
         return fail(kHtRotationOverflow, "CUDA HT rotation rejected the input; rerun on CPU for the exact error");
-    return encode(state, state.ht_tiles, codebook, symbols, int(values / kLength), beam, bits, true);
+    auto search = [&](Context &trellis) {
+        return encode(trellis, state.ht_tiles, codebook, symbols, int(values / kLength), beam, bits, true);
+    };
+    // The rotation lane remains locked until its tiles have been consumed.
+    // Only the trellis arena is serialized; another lane can already rotate.
+    return &state == &context() ? search(state) : with_context(search);
 }
 
 cudaError_t copy_decode_rectangle(void *destination, size_t destination_pitch,
@@ -1914,6 +2312,68 @@ cudaError_t copy_decode_rectangle(void *destination, size_t destination_pitch,
         return cudaMemcpyAsync(destination, source, width * rows, kind, stream);
     return cudaMemcpy2DAsync(destination, destination_pitch, source, source_pitch,
                             width, rows, kind, stream);
+}
+
+int decode_axes(DecodeStorage *storage, const void *row_kernel, int batch_cols, size_t rows,
+                int row_tiles, int tile_offset, int per_band_su, cudaStream_t stream) {
+    void *row_arguments[] = {&storage, &batch_cols, &row_tiles, &tile_offset};
+    cudaError_t error = cudaLaunchKernel(row_kernel, dim3(unsigned(batch_cols / 128), unsigned(rows / 16)),
+                                        dim3(kThreads), row_arguments, 0, stream);
+    if (error != cudaSuccess) return cuda_failure(error, "launch CUDA verifier row butterflies");
+    void *column_arguments[] = {&storage, &batch_cols, &per_band_su};
+    error = cudaLaunchKernel(reinterpret_cast<const void *>(decode_column_axis),
+        dim3(unsigned(batch_cols / 16), unsigned(rows / 128)), dim3(kThreads), column_arguments, 0, stream);
+    return error == cudaSuccess ? 0 : cuda_failure(error, "launch CUDA verifier column butterflies");
+}
+
+int decode_pair_pipeline(Context &state, const uint8_t *bytes, const float *su, const float *sv,
+                         float *output, int bands, int cols, int bits, const void *row_kernel) {
+    PairPipeline &pipe = state.pairs;
+    const int capacity = kDecodeValues / 256 / cols;
+    const int chunk = (bands + 1) / 2 < capacity ? (bands + 1) / 2 : capacity;
+    size_t pending[2] = {}, offsets[2] = {};
+    auto finish = [&](int lane) {
+        if (!pending[lane]) return 0;
+        const cudaError_t error = cudaEventSynchronize(pipe.ready[lane]);
+        if (error != cudaSuccess) return cuda_failure(error, "complete paired CUDA decode");
+        std::memcpy(output + offsets[lane], pipe.host[lane]->output, pending[lane] * sizeof(float));
+        pending[lane] = 0;
+        return 0;
+    };
+    if (!pipe.extra_table_valid) {
+        const cudaError_t error = cudaMemcpyAsync(pipe.extra->codebook, state.decode_cached_codebook.data(),
+            sizeof(pipe.extra->codebook), cudaMemcpyHostToDevice, pipe.stream);
+        if (error != cudaSuccess) return cuda_failure(error, "upload paired verifier codebook");
+        pipe.extra_table_valid = true;
+    }
+    int lane = 0;
+    for (int base = 0; base < bands; lane ^= 1) {
+        const int waited = finish(lane);
+        if (waited) return waited;
+        PairStaging *host = pipe.host[lane];
+        DecodeStorage *device = lane ? pipe.extra : state.decode_storage;
+        cudaStream_t stream = lane ? pipe.stream : state.stream;
+        const int take = chunk < bands - base ? chunk : bands - base;
+        const size_t rows = size_t(take) * 256;
+        const size_t count = rows * cols;
+        const size_t offset = size_t(base) * 256 * cols;
+        const size_t payload = count / 8 * bits;
+        std::memcpy(host->payload, bytes + offset / 8 * bits, payload);
+        cudaError_t error = cudaMemcpyAsync(device->payload, host->payload, payload, cudaMemcpyHostToDevice, stream);
+        if (error == cudaSuccess)
+            error = host->rotations.upload(device, su, cols, sv + size_t(base) * 256, rows, stream);
+        if (error != cudaSuccess) return cuda_failure(error, "stage paired CUDA input");
+        const int launched = decode_axes(device, row_kernel, cols, rows, 16, -1, 0, stream);
+        if (launched) return launched;
+        error = cudaMemcpyAsync(host->output, device->output, count * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        if (error == cudaSuccess) error = cudaEventRecord(pipe.ready[lane], stream);
+        if (error != cudaSuccess) return cuda_failure(error, "queue paired CUDA output");
+        pending[lane] = count;
+        offsets[lane] = offset;
+        base += take;
+    }
+    const int first = finish(lane);
+    return first ? first : finish(lane ^ 1);
 }
 
 int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
@@ -1933,21 +2393,35 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
                 state.decode_cached_codebook.data(), bytes_count, cudaMemcpyHostToDevice, state.stream);
             if (error != cudaSuccess) return cuda_failure(error, "upload CUDA verifier codebook");
             state.decode_codebook_valid = true;
+            state.pairs.extra_table_valid = false;
         }
     }
     const size_t full_cols = size_t(cols);
-    const size_t width_limit = full_cols < size_t(kDecodeBlocks * 128)
-        ? full_cols : size_t(kDecodeBlocks * 128);
-    const size_t band_limit = kDecodeBlocks / (width_limit / 128);
-    int per_band_su = bits != 0;
+    const size_t column_bytes = size_t(row_tiles) * size_t(32 * bits);
+    // Paired HT5 stages both projections: 20 KiB of input per 16K outputs.
+    const size_t payload_per_block = bits == 0 ? 128 * 128 / 2 : (128 / 16) * column_bytes;
+    const size_t payload_blocks = sizeof(storage->payload) / payload_per_block;
+    const size_t band_rows = tile_offset < 0 ? 256 : 128;
+    const size_t output_blocks = kDecodeBlocks * 128 / band_rows;
+    const size_t block_limit = payload_blocks < output_blocks ? payload_blocks : output_blocks;
+    const size_t width_limit = full_cols < block_limit * 128 ? full_cols : block_limit * 128;
+    const size_t band_limit = block_limit / (width_limit / 128);
+    int per_band_su = bits != 0 && tile_offset >= 0;
     const void *row_kernel = bits == 0 ? reinterpret_cast<const void *>(decode_row_axis<0>)
         : bits == 2 ? reinterpret_cast<const void *>(decode_row_axis<2>)
         : bits == 3 ? reinterpret_cast<const void *>(decode_row_axis<3>)
-        : reinterpret_cast<const void *>(decode_row_axis<4>);
+        : bits == 4 ? reinterpret_cast<const void *>(decode_row_axis<4>)
+        : reinterpret_cast<const void *>(decode_row_axis<5>);
+    if (tile_offset < 0 && bands > 1 && full_cols <= width_limit && state.budget.paired_decode()) {
+        const int setup = state.pairs.ensure();
+        if (setup) return setup;
+        if (state.pairs.extra)
+            return decode_pair_pipeline(state, bytes, su, sv, output, bands, cols, bits, row_kernel);
+    }
     for (size_t band_base = 0; band_base < size_t(bands);) {
         const size_t remaining = size_t(bands) - band_base;
         const size_t batch_bands = remaining < band_limit ? remaining : band_limit;
-        const size_t rows = batch_bands * 128;
+        const size_t rows = batch_bands * band_rows;
         for (size_t col_base = 0; col_base < full_cols; col_base += width_limit) {
             const size_t width = full_cols - col_base < width_limit
                 ? full_cols - col_base : width_limit;
@@ -1955,13 +2429,13 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
             // A horizontally split rectangle always contains one band.
             // Otherwise whole bands and their per-band metadata are contiguous.
             const float *input_su = su + (per_band_su ? band_base * full_cols : 0) + col_base;
-            cudaError_t error = cudaMemcpyAsync(storage->su, input_su,
-                width * (per_band_su ? batch_bands : 1) * sizeof(float),
-                cudaMemcpyHostToDevice, state.stream);
-            if (error != cudaSuccess) return cuda_failure(error, "upload CUDA verifier input rotation");
-            error = cudaMemcpyAsync(storage->sv, sv + band_base * 128, rows * sizeof(float),
-                                   cudaMemcpyHostToDevice, state.stream);
-            if (error != cudaSuccess) return cuda_failure(error, "upload CUDA verifier output rotation");
+            // Once pinned staging exists it owns lane zero's snapshot even
+            // for intervening dense HT or I4R calls on the same storage.
+            auto &rotations = state.pairs.host[0]
+                ? state.pairs.host[0]->rotations : state.single_rotations;
+            cudaError_t error = rotations.upload(storage, input_su, width * (per_band_su ? batch_bands : 1),
+                                                sv + band_base * band_rows, rows, state.stream);
+            if (error != cudaSuccess) return cuda_failure(error, "upload CUDA verifier rotations");
             if (bits == 0) {
                 error = copy_decode_rectangle(storage->payload, width / 2,
                     bytes + band_base * 128 * (full_cols / 2) + col_base / 2, full_cols / 2,
@@ -1975,22 +2449,15 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
                     full_cols / 64, width / 64, rows, cudaMemcpyHostToDevice, state.stream);
                 if (error != cudaSuccess) return cuda_failure(error, "upload CUDA I4R scales");
             } else {
-                const size_t column_bytes = size_t(row_tiles) * size_t(32 * bits);
                 const size_t offset = (band_base * (full_cols / 16) + col_base / 16) * column_bytes;
                 error = cudaMemcpyAsync(storage->payload, bytes + offset,
                     batch_bands * (width / 16) * column_bytes, cudaMemcpyHostToDevice, state.stream);
                 if (error != cudaSuccess) return cuda_failure(error, "upload CUDA HT verifier tiles");
             }
-            void *row_arguments[] = {&storage, &batch_cols, &row_tiles, &tile_offset};
-            error = cudaLaunchKernel(row_kernel, dim3(unsigned(width / 128), unsigned(rows / 16)),
-                                    dim3(kThreads), row_arguments, 0, state.stream);
-            if (error != cudaSuccess) return cuda_failure(error, "launch CUDA verifier row butterflies");
-            void *column_arguments[] = {&storage, &batch_cols, &per_band_su};
-            error = cudaLaunchKernel(reinterpret_cast<const void *>(decode_column_axis),
-                dim3(unsigned(width / 16), unsigned(rows / 128)), dim3(kThreads),
-                column_arguments, 0, state.stream);
-            if (error != cudaSuccess) return cuda_failure(error, "launch CUDA verifier column butterflies");
-            error = copy_decode_rectangle(output + band_base * 128 * full_cols + col_base,
+            const int launched = decode_axes(storage, row_kernel, batch_cols, rows, row_tiles,
+                                             tile_offset, per_band_su, state.stream);
+            if (launched) return launched;
+            error = copy_decode_rectangle(output + band_base * band_rows * full_cols + col_base,
                 full_cols * sizeof(float), storage->output, width * sizeof(float),
                 width * sizeof(float), rows, cudaMemcpyDeviceToHost, state.stream);
             if (error != cudaSuccess) return cuda_failure(error, "download CUDA verifier values");
@@ -2028,7 +2495,7 @@ extern "C" int ht_cuda_preflight() {
 extern "C" int ht_encode_bits_cuda(const float *tiles, const float *codebook,
                                    uint8_t *codes, int count, int beam, int bits) {
     last_error[0] = '\0';
-    if (bits != 2 && bits != 3 && bits != 4) return fail(-1, "CUDA HT bits must be 2, 3 or 4");
+    if (!is_ht_width(bits)) return fail(-1, "CUDA HT bits must be 2..5");
     if (beam < 1 || beam > kMaxBeam)
         return fail(-1, "CUDA HT beam must be 1..256; exact beam 0 and larger beams are CPU-only");
     if (count < 0) return fail(-1, "CUDA HT tile count must be nonnegative");
@@ -2047,27 +2514,38 @@ extern "C" int ht_encode_bits_cuda(const float *tiles, const float *codebook,
 }
 
 // parts == 1: one or more complete 128-row bands (row_tiles 8).
-// parts == 2: one gate band and one up band sharing su (row_tiles 16, up at 8).
-// symbols receives parts*bands*128*cols trellis symbols in tile order.
+// parts == 2: matching gate and up bands sharing su (row_tiles 16, up at 8).
+// HT5 returns 160 packed bytes per tile; other widths return 256 symbols.
 // Returns -6 when the rotation is invalid; callers rerun the CPU reference.
 extern "C" int hgn_cuda_encode_ht(const float *const *sources, const float *su,
                                   const float *const *svs, int parts, const float *codebook,
                                   uint8_t *symbols, int bands, int cols, int beam, int bits) {
     last_error[0] = '\0';
-    if (bits != 2 && bits != 3 && bits != 4) return fail(-1, "CUDA HT bits must be 2, 3 or 4");
+    if (!is_ht_width(bits)) return fail(-1, "CUDA HT bits must be 2..5");
     if (beam < 1 || beam > kMaxBeam)
         return fail(-1, "CUDA HT beam must be 1..256; exact beam 0 and larger beams are CPU-only");
-    if ((parts != 1 && parts != 2) || bands <= 0 || (parts == 2 && bands != 1) || cols <= 0 || cols % 128 != 0)
-        return fail(-1, "CUDA HT encode requires complete bands (one band per part when paired)");
+    if ((parts != 1 && parts != 2) || bands <= 0 || cols <= 0 || cols % 128 != 0)
+        return fail(-1, "CUDA HT encode requires complete bands");
     if (!sources || !su || !svs || !codebook || !symbols)
         return fail(-1, "CUDA HT encode requires nonnull buffers");
     if (size_t(bands) * size_t(parts) > size_t(std::numeric_limits<int>::max()) / 128 / size_t(cols))
         return fail(-1, "CUDA HT encode shape exceeds the native index range");
     for (int part = 0; part < parts; ++part)
         if (!sources[part] || !svs[part]) return fail(-1, "CUDA HT encode requires nonnull part buffers");
-    return with_context([&](Context &state) {
+    auto run = [&](Context &state) {
         return encode_ht_rows(state, sources, su, svs, parts, codebook, symbols, bands, cols, beam, bits);
-    });
+    };
+    if (bits == 5 && parts == 2) {
+        // Each lane owns a distinct stream, FP64 scratch, status and rotated
+        // tiles. Always lock lane -> main, never reverse the order.
+        static Context rotations[2];
+        static std::atomic<unsigned> next{0};
+        return with_context([&](Context &lane) {
+            const int result = run(lane);
+            return result == kUseSerialRotation ? with_context(run) : result;
+        }, rotations[next.fetch_add(1, std::memory_order_relaxed) % 2]);
+    }
+    return with_context(run);
 }
 
 extern "C" int hgn_cuda_i4r_preflight() {
@@ -2159,11 +2637,34 @@ extern "C" int hgn_cuda_decode_i4r(const uint8_t *codes, const uint16_t *scales,
     });
 }
 
+// All paired projections share one input rotation. sv and output are
+// interleaved in 128-row gate, up order, just like the verification loop.
+extern "C" int hgn_cuda_decode_pairs(const uint8_t *bytes, const float *codebook,
+                                     const float *su, const float *sv, float *out,
+                                     int pairs, int cols, int bits) {
+    last_error[0] = '\0';
+    if (!is_ht_width(bits) || pairs <= 0 || pairs > std::numeric_limits<int>::max() / 2)
+        return fail(-1, "invalid CUDA paired HT geometry");
+    size_t values = 0;
+    const int shape = decode_extent(2 * pairs, cols, values);
+    if (shape != 0) return shape;
+    if (!bytes || !codebook || !su || !sv || !out)
+        return fail(-1, "CUDA paired HT decode requires nonnull buffers");
+    if (address_overflows(bytes, values / 8 * bits) || address_overflows(out, values * sizeof(float))
+        || address_overflows(su, size_t(cols) * sizeof(float))
+        || address_overflows(sv, size_t(pairs) * 256 * sizeof(float))
+        || address_overflows(codebook, kStates * sizeof(float)))
+        return fail(-1, "CUDA paired HT buffer extent overflows the host address space");
+    return with_context([&](Context &state) {
+        return decode(state, bytes, nullptr, codebook, su, sv, out, pairs, cols, bits, 16, -1);
+    });
+}
+
 extern "C" int hgn_cuda_decode_ht(const uint8_t *bytes, const float *codebook,
                                  const float *su, const float *sv, float *out,
                                  int bands, int cols, int bits, int row_tiles, int tile_offset) {
     last_error[0] = '\0';
-    if (bits != 2 && bits != 3 && bits != 4) return fail(-1, "invalid HT verifier width");
+    if (!is_ht_width(bits)) return fail(-1, "invalid HT verifier width");
     if (!((row_tiles == 8 && tile_offset == 0)
           || (row_tiles == 16 && (tile_offset == 0 || tile_offset == 8))))
         return fail(-1, "invalid HT verifier tile geometry");

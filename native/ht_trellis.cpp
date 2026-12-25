@@ -1,4 +1,4 @@
-// CPU Viterbi for Halogen's scalar 16-bit / three- or four-bit-shift trellis.
+// CPU Viterbi for Halogen's scalar 16-bit trellis with two- to five-bit shifts.
 // Build: c++ -O3 -ffp-contract=off -fopenmp -shared -fPIC ht_trellis.cpp -o ht_trellis.so
 #include <algorithm>
 #include <cmath>
@@ -269,6 +269,7 @@ int encode(const float *tiles, const float *codebook,
 
 extern "C" int ht_encode_bits(const float *tiles, const float *codebook,
                                uint8_t *codes, int count, int threads, int beam, int bits) {
+    if (bits == 5) return encode<5>(tiles, codebook, codes, count, threads, beam);
     if (bits == 4) return encode<4>(tiles, codebook, codes, count, threads, beam);
     if (bits == 3) return encode<3>(tiles, codebook, codes, count, threads, beam);
     if (bits == 2) return encode<2>(tiles, codebook, codes, count, threads, beam);

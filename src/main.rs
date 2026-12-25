@@ -20,8 +20,8 @@ use std::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "Convert complete Qwen3.8 Flash-Next HF, HGN, or GGUF sources to native HGN",
-    long_about = "Deterministic native v2 (default), HT43, HT4, or experimental HT32 HGN conversion for complete Flash-Next weights. HT4 matches HT43 with all-HT4 experts; HT32 is HT43 minus one bit (even HT3 / odd HT2). Imported HGN/GGUF sources are requantized from their decoded values, not treated as original BF16. Matching config/tokenizer and all required sidecars must be supplied; no stock weights are substituted."
+    about = "Convert Qwen3.8 Flash-Next or Qwen4-35B-A3B weights to native HGN",
+    long_about = "Deterministic native HGN conversion for complete Flash-Next and Qwen4-35B-A3B weights. HT5 is specific to Qwen4-35B-A3B; GGUF input is specific to Flash-Next. Imported HGN/GGUF sources are requantized from their decoded values, not treated as original BF16. Matching config/tokenizer and all required sidecars must be supplied; no stock weights are substituted."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -71,7 +71,7 @@ enum Command {
         input: InputOptions,
         #[arg(long)]
         output: PathBuf,
-        /// Runtime decoder for HT3/HT4 and I4R; other codecs remain on CPU.
+        /// Runtime decoder for HT and I4R; other codecs remain on CPU.
         #[arg(long, value_enum, default_value_t = DecodeBackend::Cpu)]
         decode_backend: DecodeBackend,
     },
@@ -168,7 +168,7 @@ impl InputOptions {
 
 #[derive(Args)]
 struct EncodingOptions {
-    /// Native output profile: v2 (default), ht43, ht4 (all HT4), or experimental ht32 (even HT3 / odd HT2).
+    /// Native output profile; ht5 is specific to Qwen4-35B-A3B.
     #[arg(long, value_enum, default_value_t = OutputProfile::V2)]
     profile: OutputProfile,
     /// Stable seed for generated Hadamard sign vectors.
@@ -180,7 +180,7 @@ struct EncodingOptions {
     /// Deterministic approximate HT trellis beam width (1..256).
     #[arg(long, default_value_t = 128)]
     ht_beam: usize,
-    /// HT3/HT4 trellis backend; real GPU execution requires --features hip or cuda.
+    /// HT trellis backend; GPU execution requires --features hip or cuda.
     #[arg(long, value_enum, default_value_t = HtBackend::Cpu)]
     ht_backend: HtBackend,
     /// I4R rotation and quantization backend, independent of HT; GPU requires --features hip or cuda.

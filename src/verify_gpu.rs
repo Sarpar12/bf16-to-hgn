@@ -3,8 +3,8 @@
 //! I4R follows `codec::decode_rows`; HT receives the independent verifier's
 //! codebook and uses its circular-state mapping, not the encoder's decoder.
 //! Both native axis passes use ordered f64 butterflies and one final f32 cast.
-//! The native context batches arbitrary complete 128x128 blocks into a lazy
-//! workspace smaller than 64 MiB, and returns only after output is complete.
+//! The native context batches complete 128x128 blocks. Paired CUDA decoding
+//! can use two independent workspaces; calls return only after output is complete.
 //! HIP and CUDA calls serialize their shared native context with a mutex;
 //! concurrent callers retain separate thread-local errors and caller buffers.
 
@@ -191,7 +191,35 @@ pub fn decode_i4r(
     }
 }
 
-/// Decode independent HT3/HT4 verification bands, including paired gate/up.
+/// Decode a run of interleaved gate/up pairs with one shared input rotation.
+pub(crate) fn decode_cuda_pairs(
+    bytes: &[u8],
+    bits: usize,
+    su: &[f32],
+    sv: &[f32],
+    codebook: &[f32],
+) -> Result<Vec<f32>> {
+    let (count, _bands, _cols) = geometry(sv.len(), su.len())?;
+    ensure!(sv.len() % 256 == 0 && (2..=5).contains(&bits), "invalid paired HT geometry");
+    ensure!(bytes.len() == count / 8 * bits, "invalid paired HT payload size");
+    ensure!(codebook.len() == 65536, "invalid HT verifier codebook length");
+    ensure!(su.iter().chain(sv).chain(codebook).all(|v| v.is_finite()), "nonfinite paired HT metadata");
+    #[cfg(feature = "cuda")]
+    {
+        native_output(DecodeBackend::Cuda, count, "paired HT", "nonfinite HT verifier value", |out| {
+            // SAFETY: verified complete pairs, one su, all sv rows and the
+            // full verifier table. Success synchronously initializes count values.
+            unsafe {
+                hgn_cuda_decode_pairs(bytes.as_ptr(), codebook.as_ptr(), su.as_ptr(), sv.as_ptr(),
+                                      out, _bands / 2, _cols, bits as c_int)
+            }
+        })
+    }
+    #[cfg(not(feature = "cuda"))]
+    anyhow::bail!("CUDA decode backend requires a build with --features cuda")
+}
+
+/// Decode independent HT bands of widths 2 through 5, including paired gate/up.
 /// `su` contains `cols` entries per band, `sv` contains `rows` entries, and
 /// `bytes` includes both projections when `row_tiles == 16`. Only tile offsets
 /// 0 (ordinary/gate) and 8 (paired up) are legal. The supplied 65536-value
@@ -213,7 +241,7 @@ pub fn decode_ht(
         backend.is_gpu(),
         "CPU backend cannot use GPU-only HT decode"
     );
-    ensure!(bits == 3 || bits == 4, "invalid HT verifier width");
+    ensure!((2..=5).contains(&bits), "invalid HT verifier width");
     ensure!(
         (row_tiles == 8 && tile_offset == 0) || (row_tiles == 16 && matches!(tile_offset, 0 | 8)),
         "invalid HT verifier tile geometry"
@@ -363,6 +391,10 @@ unsafe extern "C" {
         bits: c_int,
         row_tiles: c_int,
         tile_offset: c_int,
+    ) -> c_int;
+    fn hgn_cuda_decode_pairs(
+        bytes: *const u8, codebook: *const f32, su: *const f32, sv: *const f32,
+        out: *mut f32, pairs: c_int, cols: c_int, bits: c_int,
     ) -> c_int;
     fn hgn_cuda_decode_preflight() -> c_int;
     fn ht_cuda_last_error() -> *const std::ffi::c_char;
@@ -522,8 +554,8 @@ mod tests {
             let sv = vec![1.0; 128];
             let mut codebook = vec![0.0; 65536];
             for (bits, tiles, offset, error) in [
-                (2, 8, 0, "verifier width"),
-                (5, 8, 0, "verifier width"),
+                (1, 8, 0, "verifier width"),
+                (6, 8, 0, "verifier width"),
                 (4, 8, 8, "tile geometry"),
                 (4, 16, 1, "tile geometry"),
                 (4, 24, 0, "tile geometry"),
@@ -897,6 +929,26 @@ mod tests {
                         &decode_i4r(backend, &block, 128, 128, &meta).unwrap(),
                         &cpu_i4r(&block, 128, 128, &su, &sv),
                     );
+                }
+            }
+        }
+
+        #[cfg(feature = "cuda")]
+        #[test]
+        #[ignore = "requires a visible CUDA device"]
+        fn cuda_combined_pairs_match_independent_offsets() {
+            for bits in [4, 5] {
+                let (bytes, su, _) = ht_input(384, 256, bits, 16);
+                let (_, _, sv) = ht_input(768, 256, bits, 8);
+                let actual = decode_cuda_pairs(&bytes, bits, &su[..256], &sv, &VERIFICATION_HT_CODEBOOK).unwrap();
+                for (i, plane) in actual.chunks_exact(128 * 256).enumerate() {
+                    let pair = i / 2;
+                    let size = bytes.len() / 3;
+                    let expected = cpu_ht(
+                        &bytes[pair * size..(pair + 1) * size], 128, 256, bits, 16, i % 2 * 8,
+                        &su[..256], &sv[i * 128..(i + 1) * 128],
+                    );
+                    equal_bits(plane, &expected);
                 }
             }
         }

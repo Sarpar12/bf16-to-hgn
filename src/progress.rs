@@ -184,10 +184,9 @@ impl From<I4rBackend> for Device {
     }
 }
 
-/// End-to-end value-processing passes. The HT backend selects HT3/HT4
-/// encoding's device and the independent I4R backend selects I4R's; every
-/// other codec runs on CPU. Reads, rotations, hashing and writes within that
-/// chunk are included.
+/// End-to-end value-processing passes. HT, I4R and Q4C-P select their
+/// devices independently; other codecs run on CPU. Reads, rotations, hashing
+/// and writes within each chunk are included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkClass {
     Copy(Encoding),
@@ -196,9 +195,9 @@ pub(crate) enum WorkClass {
     ScanFp8Scale,
 }
 
-const ENCODING_CLASSES: usize = 12;
-/// HT2/HT3/HT4, I4R and Q4C-P, each on HIP and CUDA.
-const GPU_CLASSES: usize = 10;
+const ENCODING_CLASSES: usize = 14;
+/// HT2 through HT5, I4R and Q4C-P, each on HIP and CUDA.
+const GPU_CLASSES: usize = 12;
 const WORK_CLASSES: usize = ENCODING_CLASSES + GPU_CLASSES + 3 + 2;
 
 impl WorkClass {
@@ -243,6 +242,8 @@ impl WorkClass {
                 Encoding::Ht3 | Encoding::Ht3Pk16 => 9,
                 Encoding::Ht2 => 10,
                 Encoding::I4r => 11,
+                Encoding::Ht5Pk16 => 12,
+                Encoding::Q8S32 => 13,
             },
             Self::Encode(Encoding::Ht | Encoding::HtPk16, Device::Hip) => ENCODING_CLASSES,
             Self::Encode(Encoding::Ht3 | Encoding::Ht3Pk16, Device::Hip) => ENCODING_CLASSES + 1,
@@ -254,6 +255,8 @@ impl WorkClass {
             Self::Encode(Encoding::I4r, Device::Hip) => ENCODING_CLASSES + 7,
             Self::Encode(Encoding::Q4Cp, Device::Cuda) => ENCODING_CLASSES + 8,
             Self::Encode(Encoding::Q4Cp, Device::Hip) => ENCODING_CLASSES + 9,
+            Self::Encode(Encoding::Ht5Pk16, Device::Hip) => ENCODING_CLASSES + 10,
+            Self::Encode(Encoding::Ht5Pk16, Device::Cuda) => ENCODING_CLASSES + 11,
             Self::Encode(_, Device::Hip | Device::Cuda) => {
                 unreachable!("only HT, I4R and Q4C-P encoding run on a GPU")
             }
