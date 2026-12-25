@@ -1601,11 +1601,58 @@ void append_cuda_failure(cudaError_t error, const char *operation) {
                       operation, cudaGetErrorString(error), int(error));
 }
 
+// Each in-flight paired decode owns pinned input and output until its
+// completion event fires. The first lane reuses the ordinary decoder.
+struct PairStaging {
+    uint8_t payload[kDecodeValues];
+    float su[kDecodeBlocks * 128];
+    float sv[kDecodeBlocks * 128];
+    float output[kDecodeValues];
+};
+
+struct PairPipeline {
+    DecodeStorage *extra = nullptr;
+    PairStaging *host[2] = {};
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ready[2] = {};
+    bool extra_table_valid = false;
+    bool unavailable = false;
+
+    void release() {
+        if (stream) cudaStreamSynchronize(stream);
+        for (int i = 0; i < 2; ++i) {
+            if (ready[i]) cudaEventDestroy(ready[i]);
+            if (host[i]) cudaFreeHost(host[i]);
+        }
+        if (extra) cudaFree(extra);
+        if (stream) cudaStreamDestroy(stream);
+        *this = {};
+    }
+
+    int ensure() {
+        if (extra || unavailable) return 0;
+        cudaError_t error = cudaMalloc(reinterpret_cast<void **>(&extra), sizeof(DecodeStorage));
+        for (int i = 0; i < 2 && error == cudaSuccess; ++i) {
+            error = cudaHostAlloc(reinterpret_cast<void **>(&host[i]), sizeof(PairStaging), cudaHostAllocDefault);
+            if (error == cudaSuccess) error = cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming);
+        }
+        int least = 0, greatest = 0;
+        if (error == cudaSuccess) error = cudaDeviceGetStreamPriorityRange(&least, &greatest);
+        if (error == cudaSuccess) error = cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, least);
+        if (error == cudaSuccess) return 0;
+        release();
+        // Optional buffering must not raise the minimum device or pinned RAM.
+        unavailable = error == cudaErrorMemoryAllocation;
+        return unavailable ? 0 : cuda_failure(error, "initialize paired CUDA transfer pipeline");
+    }
+};
+
 struct Context {
     std::mutex mutex;
     cudaStream_t stream = nullptr;
     DeviceStorage *storage = nullptr;
     DecodeStorage *decode_storage = nullptr;
+    PairPipeline pairs;
     I4rStorage *i4r_storage = nullptr;
     Q4Storage *q4_storage = nullptr;
     float *ht_tiles = nullptr; // Rotated tiles of one GPU-rotated HT call (grow-only).
@@ -1736,6 +1783,7 @@ struct Context {
         if (cudaGetDevice(&previous) != cudaSuccess) return;
         if (previous != 0 && cudaSetDevice(0) != cudaSuccess) return;
         if (stream) cudaStreamSynchronize(stream);
+        pairs.release();
         if (storage) cudaFree(storage);
         if (decode_storage) cudaFree(decode_storage);
         if (i4r_storage) cudaFree(i4r_storage);
@@ -1793,6 +1841,11 @@ template<class Operation> int with_context(Operation operation) {
             // caller-owned buffer. Never trust a partially uploaded cache.
             state.codebook_valid = false;
             state.decode_codebook_valid = false;
+            state.pairs.extra_table_valid = false;
+            if (state.pairs.stream) {
+                error = cudaStreamSynchronize(state.pairs.stream);
+                if (error != cudaSuccess) append_cuda_failure(error, "drain failed paired decode");
+            }
             error = cudaStreamSynchronize(state.stream);
             if (error != cudaSuccess) append_cuda_failure(error, "drain failed CUDA operation");
         }
@@ -2160,6 +2213,72 @@ cudaError_t copy_decode_rectangle(void *destination, size_t destination_pitch,
                             width, rows, kind, stream);
 }
 
+int decode_axes(DecodeStorage *storage, const void *row_kernel, int batch_cols, size_t rows,
+                int row_tiles, int tile_offset, int per_band_su, cudaStream_t stream) {
+    void *row_arguments[] = {&storage, &batch_cols, &row_tiles, &tile_offset};
+    cudaError_t error = cudaLaunchKernel(row_kernel, dim3(unsigned(batch_cols / 128), unsigned(rows / 16)),
+                                        dim3(kThreads), row_arguments, 0, stream);
+    if (error != cudaSuccess) return cuda_failure(error, "launch CUDA verifier row butterflies");
+    void *column_arguments[] = {&storage, &batch_cols, &per_band_su};
+    error = cudaLaunchKernel(reinterpret_cast<const void *>(decode_column_axis),
+        dim3(unsigned(batch_cols / 16), unsigned(rows / 128)), dim3(kThreads), column_arguments, 0, stream);
+    return error == cudaSuccess ? 0 : cuda_failure(error, "launch CUDA verifier column butterflies");
+}
+
+int decode_pair_pipeline(Context &state, const uint8_t *bytes, const float *su, const float *sv,
+                         float *output, int bands, int cols, int bits, const void *row_kernel) {
+    PairPipeline &pipe = state.pairs;
+    const int capacity = kDecodeValues / 256 / cols;
+    const int chunk = (bands + 1) / 2 < capacity ? (bands + 1) / 2 : capacity;
+    size_t pending[2] = {}, offsets[2] = {};
+    auto finish = [&](int lane) {
+        if (!pending[lane]) return 0;
+        const cudaError_t error = cudaEventSynchronize(pipe.ready[lane]);
+        if (error != cudaSuccess) return cuda_failure(error, "complete paired CUDA decode");
+        std::memcpy(output + offsets[lane], pipe.host[lane]->output, pending[lane] * sizeof(float));
+        pending[lane] = 0;
+        return 0;
+    };
+    if (!pipe.extra_table_valid) {
+        const cudaError_t error = cudaMemcpyAsync(pipe.extra->codebook, state.decode_cached_codebook.data(),
+            sizeof(pipe.extra->codebook), cudaMemcpyHostToDevice, pipe.stream);
+        if (error != cudaSuccess) return cuda_failure(error, "upload paired verifier codebook");
+        pipe.extra_table_valid = true;
+    }
+    int lane = 0;
+    for (int base = 0; base < bands; lane ^= 1) {
+        const int waited = finish(lane);
+        if (waited) return waited;
+        PairStaging *host = pipe.host[lane];
+        DecodeStorage *device = lane ? pipe.extra : state.decode_storage;
+        cudaStream_t stream = lane ? pipe.stream : state.stream;
+        const int take = chunk < bands - base ? chunk : bands - base;
+        const size_t rows = size_t(take) * 256;
+        const size_t count = rows * cols;
+        const size_t offset = size_t(base) * 256 * cols;
+        const size_t payload = count / 8 * bits;
+        std::memcpy(host->payload, bytes + offset / 8 * bits, payload);
+        std::memcpy(host->su, su, cols * sizeof(float));
+        std::memcpy(host->sv, sv + size_t(base) * 256, rows * sizeof(float));
+        cudaError_t error = cudaMemcpyAsync(device->payload, host->payload, payload, cudaMemcpyHostToDevice, stream);
+        if (error == cudaSuccess)
+            error = cudaMemcpyAsync(device->su, host->su, cols * sizeof(float), cudaMemcpyHostToDevice, stream);
+        if (error == cudaSuccess)
+            error = cudaMemcpyAsync(device->sv, host->sv, rows * sizeof(float), cudaMemcpyHostToDevice, stream);
+        if (error != cudaSuccess) return cuda_failure(error, "stage paired CUDA input");
+        const int launched = decode_axes(device, row_kernel, cols, rows, 16, -1, 0, stream);
+        if (launched) return launched;
+        error = cudaMemcpyAsync(host->output, device->output, count * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        if (error == cudaSuccess) error = cudaEventRecord(pipe.ready[lane], stream);
+        if (error != cudaSuccess) return cuda_failure(error, "queue paired CUDA output");
+        pending[lane] = count;
+        offsets[lane] = offset;
+        base += take;
+    }
+    const int first = finish(lane);
+    return first ? first : finish(lane ^ 1);
+}
+
 int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
            const float *codebook, const float *su, const float *sv, float *output,
            int bands, int cols, int bits, int row_tiles, int tile_offset) {
@@ -2177,6 +2296,7 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
                 state.decode_cached_codebook.data(), bytes_count, cudaMemcpyHostToDevice, state.stream);
             if (error != cudaSuccess) return cuda_failure(error, "upload CUDA verifier codebook");
             state.decode_codebook_valid = true;
+            state.pairs.extra_table_valid = false;
         }
     }
     const size_t full_cols = size_t(cols);
@@ -2195,6 +2315,12 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
         : bits == 3 ? reinterpret_cast<const void *>(decode_row_axis<3>)
         : bits == 4 ? reinterpret_cast<const void *>(decode_row_axis<4>)
         : reinterpret_cast<const void *>(decode_row_axis<5>);
+    if (tile_offset < 0 && bands > 1 && full_cols <= width_limit) {
+        const int setup = state.pairs.ensure();
+        if (setup) return setup;
+        if (state.pairs.extra)
+            return decode_pair_pipeline(state, bytes, su, sv, output, bands, cols, bits, row_kernel);
+    }
     for (size_t band_base = 0; band_base < size_t(bands);) {
         const size_t remaining = size_t(bands) - band_base;
         const size_t batch_bands = remaining < band_limit ? remaining : band_limit;
@@ -2231,15 +2357,9 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
                     batch_bands * (width / 16) * column_bytes, cudaMemcpyHostToDevice, state.stream);
                 if (error != cudaSuccess) return cuda_failure(error, "upload CUDA HT verifier tiles");
             }
-            void *row_arguments[] = {&storage, &batch_cols, &row_tiles, &tile_offset};
-            error = cudaLaunchKernel(row_kernel, dim3(unsigned(width / 128), unsigned(rows / 16)),
-                                    dim3(kThreads), row_arguments, 0, state.stream);
-            if (error != cudaSuccess) return cuda_failure(error, "launch CUDA verifier row butterflies");
-            void *column_arguments[] = {&storage, &batch_cols, &per_band_su};
-            error = cudaLaunchKernel(reinterpret_cast<const void *>(decode_column_axis),
-                dim3(unsigned(width / 16), unsigned(rows / 128)), dim3(kThreads),
-                column_arguments, 0, state.stream);
-            if (error != cudaSuccess) return cuda_failure(error, "launch CUDA verifier column butterflies");
+            const int launched = decode_axes(storage, row_kernel, batch_cols, rows, row_tiles,
+                                             tile_offset, per_band_su, state.stream);
+            if (launched) return launched;
             error = copy_decode_rectangle(output + band_base * band_rows * full_cols + col_base,
                 full_cols * sizeof(float), storage->output, width * sizeof(float),
                 width * sizeof(float), rows, cudaMemcpyDeviceToHost, state.stream);

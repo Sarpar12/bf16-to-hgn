@@ -788,8 +788,7 @@ impl PayloadVerifier<'_> {
             };
             Ok((start, count, batch))
         });
-        for batch in batches {
-            let (start, count, batch) = batch?;
+        let mut check = |(start, count, batch): (usize, usize, PairedBatch)| -> Result<()> {
             for pair in start..start + count {
                 for is_up in [false, true] {
                     let row = gate_row(pair) + if is_up { projection_rows } else { 0 };
@@ -853,6 +852,30 @@ impl PayloadVerifier<'_> {
                     hash.update(&pending_up);
                     pending_up.clear();
                 }
+            }
+            Ok(())
+        };
+        if cuda && pairs > limit {
+            // The worker owns the payload reader; source reads, hashing and
+            // sequential FP64 checks stay on the caller in canonical order.
+            std::thread::scope(|scope| -> Result<()> {
+                let (send, receive) = std::sync::mpsc::sync_channel(0);
+                scope.spawn(move || {
+                    for batch in batches {
+                        let failed = batch.is_err();
+                        if send.send(batch).is_err() || failed {
+                            break;
+                        }
+                    }
+                });
+                for batch in receive {
+                    check(batch?)?;
+                }
+                Ok(())
+            })?;
+        } else {
+            for batch in batches {
+                check(batch?)?;
             }
         }
         self.sources.record(info, hash, consumed)?;

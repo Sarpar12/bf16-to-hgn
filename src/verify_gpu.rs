@@ -3,8 +3,8 @@
 //! I4R follows `codec::decode_rows`; HT receives the independent verifier's
 //! codebook and uses its circular-state mapping, not the encoder's decoder.
 //! Both native axis passes use ordered f64 butterflies and one final f32 cast.
-//! The native context batches arbitrary complete 128x128 blocks into a lazy
-//! workspace smaller than 64 MiB, and returns only after output is complete.
+//! The native context batches complete 128x128 blocks. Paired CUDA decoding
+//! can use two independent workspaces; calls return only after output is complete.
 //! HIP and CUDA calls serialize their shared native context with a mutex;
 //! concurrent callers retain separate thread-local errors and caller buffers.
 

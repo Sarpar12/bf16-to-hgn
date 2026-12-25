@@ -20,7 +20,7 @@ Start with HT4/HT5 CUDA verification. Measure end-to-end throughput, transfer vo
 
 - [x] **Upload paired gate/up payloads once.** Decode both projections from the same device buffer, with their respective rotation vectors and tile offsets.
 - [x] **Batch verification across experts.** Start with all bands of one expert, then try multiple experts. Preserve expert-specific scales, source hashing order, and sequential FP64 error accumulation.
-- [ ] **Overlap verification with transfers and CPU checks.** Try two buffers, pinned host staging, CUDA streams, and completion events. Test a third buffer only if the GPU still waits for work.
+- [x] **Overlap verification with transfers and CPU checks.** Try two buffers, pinned host staging, CUDA streams, and completion events. Test a third buffer only if the GPU still waits for work.
 - [ ] **Keep reusable rotation vectors on device.** Reuse unchanged vectors across batches without carrying stale scales across experts or tensors.
 - [ ] **Pipeline quantization on device.** Build on existing CPU read-ahead by staging and rotating the next batch while the current batch runs trellis search. Keep output writes ordered.
 - [ ] **Tune an adaptive VRAM budget.** Compare current allocations with 1 GiB and 2 GiB budgets on a 24 GiB L4. Leave headroom for other workloads and retain a low-memory path.
