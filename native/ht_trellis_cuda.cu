@@ -584,6 +584,7 @@ template<int Bits> struct BlockState {
     int digit;
     int rank;
     int stop;
+    unsigned bin_size;
     int end;
     int count;
     int boundary;
@@ -979,6 +980,7 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
                         shared.digit = bin;
                         shared.rank = int(rank - before_bin);
                         shared.stop = rank - before_bin + 1U == here;
+                        shared.bin_size = here;
                         break;
                     }
                     before_bin += here;
@@ -990,6 +992,46 @@ __device__ __forceinline__ void select_set(const Path *candidates, int size, int
         rank = unsigned(shared.rank);
         // The next accumulation barrier precedes any new digit/rank writes.
         full_bin = shared.stop;
+        if constexpr (Bits == 5) {
+            if (!full_bin && shift && shared.bin_size <= 32) {
+                // The spare histogram is already empty. Gather only costs:
+                // equal-cost histories are still compacted in original order.
+                unsigned *small = shared.histogram[plane];
+                #pragma unroll
+                for (int i = 0; i < rounds; ++i) {
+                    const unsigned cost = load(i);
+                    if ((cost >> shift) == high) small[1 + atomicAdd(small, 1U)] = cost;
+                }
+                __syncthreads();
+                if (warp == 0) {
+                    unsigned cost = unsigned(lane) < shared.bin_size ? small[1 + lane] : ~0U;
+                    const unsigned original = cost;
+                    #pragma unroll
+                    for (int span = 2; span <= 32; span *= 2) {
+                        #pragma unroll
+                        for (int stride = span / 2; stride; stride /= 2) {
+                            const unsigned peer = __shfl_xor_sync(0xffffffffU, cost, stride);
+                            const bool upper = bool(lane & span) != bool(lane & stride);
+                            cost = upper ? max(cost, peer) : min(cost, peer);
+                        }
+                    }
+                    const unsigned cutoff = __shfl_sync(0xffffffffU, cost, rank);
+                    const unsigned less = __popc(__ballot_sync(0xffffffffU, original < cutoff));
+                    const unsigned through = __popc(__ballot_sync(0xffffffffU, original <= cutoff));
+                    if (lane == 0) {
+                        shared.digit = int(cutoff);
+                        shared.rank = int(rank - less);
+                        shared.stop = rank + 1 == through;
+                    }
+                }
+                __syncthreads();
+                high = unsigned(shared.digit);
+                rank = unsigned(shared.rank);
+                full_bin = shared.stop;
+                shift = 0;
+                break;
+            }
+        }
     }
 
     // Packed counts: strictly lower prefixes in the low half, equal in the
