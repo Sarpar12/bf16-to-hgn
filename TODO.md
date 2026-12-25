@@ -18,7 +18,7 @@ Focus on `layers.0.mlp.experts.gate_up_proj.weight` during **Convert passes**, n
 
 Start with HT4/HT5 CUDA verification. Measure end-to-end throughput, transfer volume, GPU idle time, and peak device and pinned host memory. Increase the budget only when it improves throughput.
 
-- [ ] **Upload paired gate/up payloads once.** Decode both projections from the same device buffer, with their respective rotation vectors and tile offsets.
+- [x] **Upload paired gate/up payloads once.** Decode both projections from the same device buffer, with their respective rotation vectors and tile offsets.
 - [ ] **Batch verification across experts.** Start with all bands of one expert, then try multiple experts. Preserve expert-specific scales, source hashing order, and sequential FP64 error accumulation.
 - [ ] **Overlap verification with transfers and CPU checks.** Try two buffers, pinned host staging, CUDA streams, and completion events. Test a third buffer only if the GPU still waits for work.
 - [ ] **Keep reusable rotation vectors on device.** Reuse unchanged vectors across batches without carrying stale scales across experts or tensors.

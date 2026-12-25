@@ -761,9 +761,18 @@ impl PayloadVerifier<'_> {
                 offset = offset
                     .checked_add(paired_bytes as u64)
                     .context("paired verification offset overflow")?;
+                let gate_row = expert * expert_rows + band * 128;
+                let paired = if self.decode_backend == DecodeBackend::Cuda {
+                    let (su, gate) = verification_rotation_slice(tensor, &self.rotations, gate_row, 128)?;
+                    let (_, up) = verification_rotation_slice(tensor, &self.rotations, gate_row + projection_rows, 128)?;
+                    Some(verify_gpu::decode_cuda_pairs(
+                        &bytes, bits, su, &[gate, up].concat(), verification_codebook(tensor.encoding)?,
+                    )?)
+                } else {
+                    None
+                };
                 for is_up in [false, true] {
-                    let row =
-                        expert * expert_rows + band * 128 + if is_up { projection_rows } else { 0 };
+                    let row = gate_row + if is_up { projection_rows } else { 0 };
                     if self.stage.is_enabled() {
                         tensor_progress::rows(
                             self.stage,
@@ -790,18 +799,16 @@ impl PayloadVerifier<'_> {
                     consumed = consumed
                         .checked_add(raw.len() as u64)
                         .context("source coverage overflow")?;
-                    let (su, sv) = verification_rotation_slice(tensor, &self.rotations, row, 128)?;
-                    let decoded = decode_ht_for_verification(
-                        self.decode_backend,
-                        tensor.encoding,
-                        &bytes,
-                        bits,
-                        cols,
-                        Some(is_up),
-                        su,
-                        sv,
-                    )?;
-                    accumulate_errors(&mut totals, &source, &decoded)?;
+                    if let Some(decoded) = &paired {
+                        let start = usize::from(is_up) * 128 * cols;
+                        accumulate_errors(&mut totals, &source, &decoded[start..start + 128 * cols])?;
+                    } else {
+                        let (su, sv) = verification_rotation_slice(tensor, &self.rotations, row, 128)?;
+                        let decoded = decode_ht_for_verification(
+                            self.decode_backend, tensor.encoding, &bytes, bits, cols, Some(is_up), su, sv,
+                        )?;
+                        accumulate_errors(&mut totals, &source, &decoded)?;
+                    }
                     if self.stage.is_enabled() {
                         tensor_progress::rows(
                             self.stage,
@@ -1010,6 +1017,14 @@ static VERIFICATION_PK16_CODEBOOK: std::sync::LazyLock<Vec<f32>> =
         })
     });
 
+fn verification_codebook(encoding: Encoding) -> Result<&'static [f32]> {
+    match encoding {
+        Encoding::Ht | Encoding::Ht2 | Encoding::Ht3 => Ok(&VERIFICATION_HT_CODEBOOK),
+        Encoding::HtPk16 | Encoding::Ht3Pk16 | Encoding::Ht5Pk16 => Ok(&VERIFICATION_PK16_CODEBOOK),
+        _ => bail!("HT verification requires an HT encoding"),
+    }
+}
+
 fn decode_ht_for_verification(
     backend: DecodeBackend,
     encoding: Encoding,
@@ -1020,11 +1035,7 @@ fn decode_ht_for_verification(
     su: &[f32],
     sv: &[f32],
 ) -> Result<Vec<f32>> {
-    let codebook = match encoding {
-        Encoding::Ht | Encoding::Ht2 | Encoding::Ht3 => &VERIFICATION_HT_CODEBOOK[..],
-        Encoding::HtPk16 | Encoding::Ht3Pk16 | Encoding::Ht5Pk16 => &VERIFICATION_PK16_CODEBOOK[..],
-        _ => bail!("HT verification requires an HT encoding"),
-    };
+    let codebook = verification_codebook(encoding)?;
     match backend {
         DecodeBackend::Cpu => decode_ht_independent(bytes, bits, cols, paired, su, sv, codebook),
         DecodeBackend::Hip | DecodeBackend::Cuda => verify_gpu::decode_ht(

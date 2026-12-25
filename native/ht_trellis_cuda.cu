@@ -243,8 +243,11 @@ __global__ __launch_bounds__(kThreads) void decode_row_axis(
         } else {
             // Independent verifier mapping: address the circular 16-bit state
             // directly, rather than using the encoder's symbol decoder.
-            const int tile = ((row / 128) * (cols / 16) + col / 16) * row_tiles
-                + (row % 128) / 16 + tile_offset;
+            // A negative offset requests both projections in gate/up order.
+            const int band = tile_offset < 0 ? row / 256 : row / 128;
+            const int offset = tile_offset < 0 ? (row / 128 % 2) * 8 : tile_offset;
+            const int tile = (band * (cols / 16) + col / 16) * row_tiles
+                + (row % 128) / 16 + offset;
             const int value = (col % 16 / 8) * 128 + (row % 16) * 8 + col % 8;
             const int start = (Bits * (value + 1) + 256 * Bits - 16) % (256 * Bits);
             const int word = start / 32;
@@ -2181,10 +2184,12 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
     // Paired HT5 stages both projections: 20 KiB of input per 16K outputs.
     const size_t payload_per_block = bits == 0 ? 128 * 128 / 2 : (128 / 16) * column_bytes;
     const size_t payload_blocks = sizeof(storage->payload) / payload_per_block;
-    const size_t block_limit = payload_blocks < kDecodeBlocks ? payload_blocks : kDecodeBlocks;
+    const size_t band_rows = tile_offset < 0 ? 256 : 128;
+    const size_t output_blocks = kDecodeBlocks * 128 / band_rows;
+    const size_t block_limit = payload_blocks < output_blocks ? payload_blocks : output_blocks;
     const size_t width_limit = full_cols < block_limit * 128 ? full_cols : block_limit * 128;
     const size_t band_limit = block_limit / (width_limit / 128);
-    int per_band_su = bits != 0;
+    int per_band_su = bits != 0 && tile_offset >= 0;
     const void *row_kernel = bits == 0 ? reinterpret_cast<const void *>(decode_row_axis<0>)
         : bits == 2 ? reinterpret_cast<const void *>(decode_row_axis<2>)
         : bits == 3 ? reinterpret_cast<const void *>(decode_row_axis<3>)
@@ -2193,7 +2198,7 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
     for (size_t band_base = 0; band_base < size_t(bands);) {
         const size_t remaining = size_t(bands) - band_base;
         const size_t batch_bands = remaining < band_limit ? remaining : band_limit;
-        const size_t rows = batch_bands * 128;
+        const size_t rows = batch_bands * band_rows;
         for (size_t col_base = 0; col_base < full_cols; col_base += width_limit) {
             const size_t width = full_cols - col_base < width_limit
                 ? full_cols - col_base : width_limit;
@@ -2205,7 +2210,7 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
                 width * (per_band_su ? batch_bands : 1) * sizeof(float),
                 cudaMemcpyHostToDevice, state.stream);
             if (error != cudaSuccess) return cuda_failure(error, "upload CUDA verifier input rotation");
-            error = cudaMemcpyAsync(storage->sv, sv + band_base * 128, rows * sizeof(float),
+            error = cudaMemcpyAsync(storage->sv, sv + band_base * band_rows, rows * sizeof(float),
                                    cudaMemcpyHostToDevice, state.stream);
             if (error != cudaSuccess) return cuda_failure(error, "upload CUDA verifier output rotation");
             if (bits == 0) {
@@ -2235,7 +2240,7 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
                 dim3(unsigned(width / 16), unsigned(rows / 128)), dim3(kThreads),
                 column_arguments, 0, state.stream);
             if (error != cudaSuccess) return cuda_failure(error, "launch CUDA verifier column butterflies");
-            error = copy_decode_rectangle(output + band_base * 128 * full_cols + col_base,
+            error = copy_decode_rectangle(output + band_base * band_rows * full_cols + col_base,
                 full_cols * sizeof(float), storage->output, width * sizeof(float),
                 width * sizeof(float), rows, cudaMemcpyDeviceToHost, state.stream);
             if (error != cudaSuccess) return cuda_failure(error, "download CUDA verifier values");
@@ -2401,6 +2406,29 @@ extern "C" int hgn_cuda_decode_i4r(const uint8_t *codes, const uint16_t *scales,
         return fail(-1, "CUDA I4R decode buffer extent overflows the host address space");
     return with_context([&](Context &state) {
         return decode(state, codes, scales, nullptr, su, sv, out, bands, cols, 0, 8, 0);
+    });
+}
+
+// All paired projections share one input rotation. sv and output are
+// interleaved in 128-row gate, up order, just like the verification loop.
+extern "C" int hgn_cuda_decode_pairs(const uint8_t *bytes, const float *codebook,
+                                     const float *su, const float *sv, float *out,
+                                     int pairs, int cols, int bits) {
+    last_error[0] = '\0';
+    if (!is_ht_width(bits) || pairs <= 0 || pairs > std::numeric_limits<int>::max() / 2)
+        return fail(-1, "invalid CUDA paired HT geometry");
+    size_t values = 0;
+    const int shape = decode_extent(2 * pairs, cols, values);
+    if (shape != 0) return shape;
+    if (!bytes || !codebook || !su || !sv || !out)
+        return fail(-1, "CUDA paired HT decode requires nonnull buffers");
+    if (address_overflows(bytes, values / 8 * bits) || address_overflows(out, values * sizeof(float))
+        || address_overflows(su, size_t(cols) * sizeof(float))
+        || address_overflows(sv, size_t(pairs) * 256 * sizeof(float))
+        || address_overflows(codebook, kStates * sizeof(float)))
+        return fail(-1, "CUDA paired HT buffer extent overflows the host address space");
+    return with_context([&](Context &state) {
+        return decode(state, bytes, nullptr, codebook, su, sv, out, pairs, cols, bits, 16, -1);
     });
 }
 
