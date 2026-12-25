@@ -38,15 +38,15 @@ fn tensor_source(root: &Path, name: &str, shape: &[u64], input: &[f32]) -> Snaps
 #[test]
 fn paired_stream_encode_and_independent_verify_cover_canonical_source_order() {
     let directory = tempfile::tempdir().unwrap();
-    let (experts, expert_rows, cols) = (2, 512, 128);
+    let (experts, expert_rows, cols) = (3, 512, 128);
     let values: Vec<f32> = (0..experts * expert_rows * cols)
         .map(|index| (index % 29) as f32 / 32.0 + (index / (128 * cols)) as f32 / 8.0)
         .collect();
-    let snapshot = expert_source(&directory.path().join("source"), &[2, 512, 128], &values);
+    let snapshot = expert_source(&directory.path().join("source"), &[3, 512, 128], &values);
     for encoding in [Encoding::Ht, Encoding::Ht3, Encoding::Ht5Pk16] {
         let logical = TensorPlan {
             name: "layers.1.mlp.experts.gate_up_proj.weight".into(),
-            shape: vec![2, 512, 128],
+            shape: vec![3, 512, 128],
             encoding,
             origin: Origin::Tensor {
                 name: "expert".into(),
@@ -103,7 +103,7 @@ fn paired_stream_encode_and_independent_verify_cover_canonical_source_order() {
         writer.finish().unwrap();
         if encoding == Encoding::Ht5Pk16 {
             // Exercise the same bounded producer/consumer path without a
-            // device. Two experts must preserve both source and payload order.
+            // device. Three experts exercise lane reuse and a partial final wave.
             let piped_path = directory.path().join("pipelined.hgn");
             let mut piped = Writer::create(&piped_path, &plan).unwrap();
             let piped_hash = encode_gate_up(

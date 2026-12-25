@@ -234,7 +234,7 @@ BIN=./target/release/bf16-to-hgn
 
 The [CUDA implementation](native/ht_trellis_cuda.cu) uses a persistent tile grid, radix selection with exact tie replay, and ordered F64 GPU rotations. HT5 computes `pk16` entries on device only for an exact table match; custom codebooks use the uploaded table. Conversion packs each HT5 tile on device and downloads 160 bytes rather than 256 unpacked symbols. A launch is capped at 16,384 tiles.
 
-CUDA HT5 batches up to four gate/up pairs per call, so a `[1024,2048]` expert takes one call instead of four. During Convert passes the CPU reads and hashes the next batch while CUDA encodes the current one. At most two batches of gate/up inputs are live. Down and dense matrices can also batch multiple 128-row bands within one expert, under the host value cap. Reducing the beam to 64 is a quality/speed experiment, not a byte-compatible optimization. Do not infer L4 throughput from CPU or HIP parity.
+CUDA HT5 batches up to four gate/up pairs per call, so a `[1024,2048]` expert takes one call instead of four. During Convert passes two workers can upload and rotate the next batch on a separate CUDA stream while the current batch runs trellis search. The CPU reads, hashes and writes in source order, with at most two batches of gate/up inputs live. Down and dense matrices can also batch multiple 128-row bands within one expert, under the host value cap. Reducing the beam to 64 is a quality/speed experiment, not a byte-compatible optimization. Do not infer L4 throughput from CPU or HIP parity.
 
 ### Targeted checks
 

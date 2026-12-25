@@ -955,73 +955,102 @@ fn encode_gate_up(
             Ok(GateUpBatch { gate_row, rows, gate, up })
         });
 
-    let mut encode = |input: &mut dyn Iterator<Item = Result<GateUpBatch>>| -> Result<()> {
-        let mut offset = 0;
-        loop {
-            // Count only exposed read time, not CPU work hidden by the previous GPU call.
-            let started = stage.start_work();
-            let Some(batch) = input.next() else { break };
-            let GateUpBatch { gate_row, rows: take, gate, up } = batch?;
-            tensor_progress::rows(
-                stage, tensor, "encode", encode_backend(tensor, options), gate_row, take, false, true,
-            );
-            let (su, gate_sv) = rotation_slice(tensor, vectors, gate_row, take)?;
-            let (_, up_sv) = rotation_slice(tensor, vectors, gate_row + half_rows, take)?;
-            let gate_meta = QuantMeta {
-                su,
-                sv: gate_sv,
-                threads: options.threads,
-                ht_beam: options.ht_beam,
-                ht_backend: options.ht_backend,
-                i4r_backend: options.i4r_backend,
-                q4cp_backend: options.q4cp_backend,
-                ..QuantMeta::default()
-            };
-            let up_meta = QuantMeta {
-                sv: up_sv,
-                ..gate_meta
-            };
-            let bytes = codec::encode_ht_gate_up_bands(
-                tensor.encoding,
-                &gate,
-                &up,
-                cols,
-                &gate_meta,
-                &up_meta,
-            )?;
-            let batch_bytes = pair_bytes * (take / MATRIX_ROWS) as u64;
-            ensure!(bytes.len() as u64 == batch_bytes, "paired HT encoder size mismatch");
-            writer.write_at(index, offset, &bytes)?;
-            offset = offset
-                .checked_add(batch_bytes)
-                .context("expert payload offset overflow")?;
-            tensor_progress::rows(
-                stage, tensor, "encode", encode_backend(tensor, options), gate_row, take, true, true,
-            );
-            stage.advance_work(class, (2 * take * cols) as u64, started);
-        }
-        ensure!(offset == writer.layout.entries[index].size, "incomplete paired HT payload");
+    let encode = |batch: GateUpBatch| -> Result<Vec<u8>> {
+        let GateUpBatch { gate_row, rows, gate, up } = batch;
+        let (su, gate_sv) = rotation_slice(tensor, vectors, gate_row, rows)?;
+        let (_, up_sv) = rotation_slice(tensor, vectors, gate_row + half_rows, rows)?;
+        let gate_meta = QuantMeta {
+            su,
+            sv: gate_sv,
+            threads: options.threads,
+            ht_beam: options.ht_beam,
+            ht_backend: options.ht_backend,
+            i4r_backend: options.i4r_backend,
+            q4cp_backend: options.q4cp_backend,
+            ..QuantMeta::default()
+        };
+        let up_meta = QuantMeta { sv: up_sv, ..gate_meta };
+        codec::encode_ht_gate_up_bands(tensor.encoding, &gate, &up, cols, &gate_meta, &up_meta)
+    };
+    let mut offset = 0;
+    let mut started = stage.start_work();
+    let mut write = |row: usize, rows: usize, bytes: Vec<u8>| -> Result<()> {
+        let batch_bytes = pair_bytes * (rows / MATRIX_ROWS) as u64;
+        ensure!(bytes.len() as u64 == batch_bytes, "paired HT encoder size mismatch");
+        writer.write_at(index, offset, &bytes)?;
+        offset = offset.checked_add(batch_bytes).context("expert payload offset overflow")?;
+        tensor_progress::rows(
+            stage, tensor, "encode", encode_backend(tensor, options), row, rows, true, true,
+        );
+        stage.advance_work(class, (2 * rows * cols) as u64, started);
+        started = stage.start_work();
         Ok(())
     };
     if max_pairs == 1 {
-        encode(&mut batches)?;
+        for batch in batches {
+            let batch = batch?;
+            tensor_progress::rows(
+                stage, tensor, "encode", encode_backend(tensor, options),
+                batch.gate_row, batch.rows, false, true,
+            );
+            write(batch.gate_row, batch.rows, encode(batch)?)?;
+        }
     } else {
-        // TensorSource need not be Sync. Read and hash on the caller; only
-        // the worker owns the encoder and writer. A rendezvous permits one
-        // batch in preparation and one in flight, with no queued backlog.
-        std::thread::scope(|scope| {
-            let (send, receive) = std::sync::mpsc::sync_channel(0);
-            let worker = scope.spawn(move || encode(&mut receive.into_iter()));
-            for batch in batches {
-                let failed = batch.is_err();
-                if send.send(batch).is_err() || failed {
-                    break;
+        // The caller owns the non-Sync source, hash and writer. Each
+        // worker can rotate its batch while the other runs trellis search.
+        // Drain in submission order, including on a partial final wave.
+        std::thread::scope(|scope| -> Result<()> {
+            let lanes = std::array::from_fn::<_, 2, _>(|_| {
+                let (send, jobs) = std::sync::mpsc::sync_channel::<GateUpBatch>(0);
+                let (done, results) = std::sync::mpsc::sync_channel(1);
+                scope.spawn(move || {
+                    for batch in jobs {
+                        let result = encode(batch);
+                        let failed = result.is_err();
+                        if done.send(result).is_err() || failed {
+                            break;
+                        }
+                    }
+                });
+                (send, results)
+            });
+            let mut pending = std::collections::VecDeque::with_capacity(lanes.len());
+            let mut drain = |(lane, row, rows): (usize, usize, usize)| -> Result<()> {
+                let bytes = lanes[lane].1.recv().context("gate/up worker stopped")??;
+                write(row, rows, bytes)
+            };
+            let mut next = 0;
+            loop {
+                if pending.len() == lanes.len() {
+                    drain(pending.pop_front().unwrap())?;
                 }
+                let batch = match batches.next() {
+                    None => break,
+                    Some(Ok(batch)) => batch,
+                    Some(Err(error)) => {
+                        for job in pending {
+                            drain(job)?;
+                        }
+                        return Err(error);
+                    }
+                };
+                if pending.is_empty() {
+                    tensor_progress::rows(
+                        stage, tensor, "encode", encode_backend(tensor, options),
+                        batch.gate_row, batch.rows, false, true,
+                    );
+                }
+                pending.push_back((next, batch.gate_row, batch.rows));
+                lanes[next].0.send(batch).map_err(|_| anyhow::anyhow!("gate/up worker stopped"))?;
+                next = (next + 1) % lanes.len();
             }
-            drop(send);
-            worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            for job in pending {
+                drain(job)?;
+            }
+            Ok(())
         })?;
     }
+    ensure!(offset == writer.layout.entries[index].size, "incomplete paired HT payload");
     Ok(format!("{:x}", hash.finalize()))
 }
 

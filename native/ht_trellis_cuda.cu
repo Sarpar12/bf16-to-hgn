@@ -14,6 +14,7 @@
 #include <math_constants.h>
 
 #include <array>
+#include <atomic>
 #include <cfenv>
 #include <cmath>
 #include <cstddef>
@@ -1845,11 +1846,10 @@ int check_host_rounding() {
     return 0;
 }
 
-template<class Operation> int with_context(Operation operation) {
+template<class Operation> int with_context(Operation operation, Context &state = context()) {
     try {
         const int rounding = check_host_rounding();
         if (rounding != 0) return rounding;
-        Context &state = context();
         std::lock_guard<std::mutex> lock(state.mutex);
         if (!state.stream) {
             int devices = 0;
@@ -2166,8 +2166,7 @@ constexpr int kHtRotationOverflow = -6;
 int encode_ht_rows(Context &state, const float *const *sources, const float *su,
                    const float *const *svs, int parts, const float *codebook, uint8_t *symbols,
                    int bands, int cols, int beam, int bits) {
-    int allocation = state.ensure_i4r_encoder();
-    if (allocation == 0) allocation = state.ensure_encoder();
+    const int allocation = state.ensure_i4r_encoder();
     if (allocation != 0) return allocation;
     const size_t full_cols = size_t(cols);
     const size_t values = size_t(parts) * size_t(bands) * 128 * full_cols;
@@ -2237,7 +2236,12 @@ int encode_ht_rows(Context &state, const float *const *sources, const float *su,
     if (error != cudaSuccess) return cuda_failure(error, "complete CUDA HT rotation");
     if (state.i4r_status.rotation_overflow)
         return fail(kHtRotationOverflow, "CUDA HT rotation rejected the input; rerun on CPU for the exact error");
-    return encode(state, state.ht_tiles, codebook, symbols, int(values / kLength), beam, bits, true);
+    auto search = [&](Context &trellis) {
+        return encode(trellis, state.ht_tiles, codebook, symbols, int(values / kLength), beam, bits, true);
+    };
+    // The rotation lane remains locked until its tiles have been consumed.
+    // Only the trellis arena is serialized; another lane can already rotate.
+    return &state == &context() ? search(state) : with_context(search);
 }
 
 cudaError_t copy_decode_rectangle(void *destination, size_t destination_pitch,
@@ -2468,9 +2472,17 @@ extern "C" int hgn_cuda_encode_ht(const float *const *sources, const float *su,
         return fail(-1, "CUDA HT encode shape exceeds the native index range");
     for (int part = 0; part < parts; ++part)
         if (!sources[part] || !svs[part]) return fail(-1, "CUDA HT encode requires nonnull part buffers");
-    return with_context([&](Context &state) {
+    auto run = [&](Context &state) {
         return encode_ht_rows(state, sources, su, svs, parts, codebook, symbols, bands, cols, beam, bits);
-    });
+    };
+    if (bits == 5 && parts == 2) {
+        // Each lane owns a distinct stream, FP64 scratch, status and rotated
+        // tiles. Always lock lane -> main, never reverse the order.
+        static Context rotations[2];
+        static std::atomic<unsigned> next{0};
+        return with_context(run, rotations[next.fetch_add(1, std::memory_order_relaxed) % 2]);
+    }
+    return with_context(run);
 }
 
 extern "C" int hgn_cuda_i4r_preflight() {
