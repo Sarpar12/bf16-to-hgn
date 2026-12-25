@@ -23,6 +23,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <new>
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <xmmintrin.h>
@@ -1601,12 +1602,41 @@ void append_cuda_failure(cudaError_t error, const char *operation) {
                       operation, cudaGetErrorString(error), int(error));
 }
 
+// The host snapshot belongs to one device buffer, not to a tensor or
+// caller pointer. Compare raw bytes so even changes of zero sign propagate.
+struct RotationSnapshot {
+    float data[kDecodeBlocks * 128];
+    size_t count = 0;
+
+    bool update(const float *input, size_t n) {
+        if (count == n && !std::memcmp(data, input, n * sizeof(float))) return false;
+        std::memcpy(data, input, n * sizeof(float));
+        count = n;
+        return true;
+    }
+};
+
+struct DecodeRotations {
+    RotationSnapshot su, sv;
+
+    cudaError_t upload(DecodeStorage *device, const float *input, size_t inputs,
+                       const float *output, size_t rows, cudaStream_t stream) {
+        cudaError_t error = cudaSuccess;
+        if (su.update(input, inputs))
+            error = cudaMemcpyAsync(device->su, su.data, inputs * sizeof(float), cudaMemcpyHostToDevice, stream);
+        if (error == cudaSuccess && sv.update(output, rows))
+            error = cudaMemcpyAsync(device->sv, sv.data, rows * sizeof(float), cudaMemcpyHostToDevice, stream);
+        return error;
+    }
+
+    void invalidate() { su.count = sv.count = 0; }
+};
+
 // Each in-flight paired decode owns pinned input and output until its
 // completion event fires. The first lane reuses the ordinary decoder.
 struct PairStaging {
     uint8_t payload[kDecodeValues];
-    float su[kDecodeBlocks * 128];
-    float sv[kDecodeBlocks * 128];
+    DecodeRotations rotations;
     float output[kDecodeValues];
 };
 
@@ -1634,7 +1664,10 @@ struct PairPipeline {
         cudaError_t error = cudaMalloc(reinterpret_cast<void **>(&extra), sizeof(DecodeStorage));
         for (int i = 0; i < 2 && error == cudaSuccess; ++i) {
             error = cudaHostAlloc(reinterpret_cast<void **>(&host[i]), sizeof(PairStaging), cudaHostAllocDefault);
-            if (error == cudaSuccess) error = cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming);
+            if (error == cudaSuccess) {
+                new (host[i]) PairStaging;
+                error = cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming);
+            }
         }
         int least = 0, greatest = 0;
         if (error == cudaSuccess) error = cudaDeviceGetStreamPriorityRange(&least, &greatest);
@@ -1653,6 +1686,7 @@ struct Context {
     DeviceStorage *storage = nullptr;
     DecodeStorage *decode_storage = nullptr;
     PairPipeline pairs;
+    DecodeRotations single_rotations;
     I4rStorage *i4r_storage = nullptr;
     Q4Storage *q4_storage = nullptr;
     float *ht_tiles = nullptr; // Rotated tiles of one GPU-rotated HT call (grow-only).
@@ -1842,6 +1876,9 @@ template<class Operation> int with_context(Operation operation) {
             state.codebook_valid = false;
             state.decode_codebook_valid = false;
             state.pairs.extra_table_valid = false;
+            state.single_rotations.invalidate();
+            for (PairStaging *host : state.pairs.host)
+                if (host) host->rotations.invalidate();
             if (state.pairs.stream) {
                 error = cudaStreamSynchronize(state.pairs.stream);
                 if (error != cudaSuccess) append_cuda_failure(error, "drain failed paired decode");
@@ -2258,13 +2295,9 @@ int decode_pair_pipeline(Context &state, const uint8_t *bytes, const float *su, 
         const size_t offset = size_t(base) * 256 * cols;
         const size_t payload = count / 8 * bits;
         std::memcpy(host->payload, bytes + offset / 8 * bits, payload);
-        std::memcpy(host->su, su, cols * sizeof(float));
-        std::memcpy(host->sv, sv + size_t(base) * 256, rows * sizeof(float));
         cudaError_t error = cudaMemcpyAsync(device->payload, host->payload, payload, cudaMemcpyHostToDevice, stream);
         if (error == cudaSuccess)
-            error = cudaMemcpyAsync(device->su, host->su, cols * sizeof(float), cudaMemcpyHostToDevice, stream);
-        if (error == cudaSuccess)
-            error = cudaMemcpyAsync(device->sv, host->sv, rows * sizeof(float), cudaMemcpyHostToDevice, stream);
+            error = host->rotations.upload(device, su, cols, sv + size_t(base) * 256, rows, stream);
         if (error != cudaSuccess) return cuda_failure(error, "stage paired CUDA input");
         const int launched = decode_axes(device, row_kernel, cols, rows, 16, -1, 0, stream);
         if (launched) return launched;
@@ -2332,13 +2365,13 @@ int decode(Context &state, const uint8_t *bytes, const uint16_t *scales,
             // A horizontally split rectangle always contains one band.
             // Otherwise whole bands and their per-band metadata are contiguous.
             const float *input_su = su + (per_band_su ? band_base * full_cols : 0) + col_base;
-            cudaError_t error = cudaMemcpyAsync(storage->su, input_su,
-                width * (per_band_su ? batch_bands : 1) * sizeof(float),
-                cudaMemcpyHostToDevice, state.stream);
-            if (error != cudaSuccess) return cuda_failure(error, "upload CUDA verifier input rotation");
-            error = cudaMemcpyAsync(storage->sv, sv + band_base * band_rows, rows * sizeof(float),
-                                   cudaMemcpyHostToDevice, state.stream);
-            if (error != cudaSuccess) return cuda_failure(error, "upload CUDA verifier output rotation");
+            // Once pinned staging exists it owns lane zero's snapshot even
+            // for intervening dense HT or I4R calls on the same storage.
+            auto &rotations = state.pairs.host[0]
+                ? state.pairs.host[0]->rotations : state.single_rotations;
+            cudaError_t error = rotations.upload(storage, input_su, width * (per_band_su ? batch_bands : 1),
+                                                sv + band_base * band_rows, rows, state.stream);
+            if (error != cudaSuccess) return cuda_failure(error, "upload CUDA verifier rotations");
             if (bits == 0) {
                 error = copy_decode_rectangle(storage->payload, width / 2,
                     bytes + band_base * 128 * (full_cols / 2) + col_base / 2, full_cols / 2,
