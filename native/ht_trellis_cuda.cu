@@ -561,12 +561,13 @@ template<int Bits> struct BlockState {
     static constexpr int histories = kStates >> Bits;
     static constexpr int groups = histories >> Bits;
     Path active[kMaxBeam];
-    // Per-group parent lists: head[group] -> active index -> next[index].
-    // List order is arbitrary; expansion's result does not depend on it.
-    unsigned head[groups]; // 32-bit: CUDA has no 16-bit atomicExch.
-    uint16_t next[kMaxBeam];
-    uint16_t ordered_groups[groups];
-    unsigned touched[(groups + 31) / 32];
+    // HT5: one bit per possible high state in the group, with a direct
+    // state-to-active map. Other widths retain sparse linked lists.
+    unsigned head[groups];
+    uint8_t parent_index[Bits == 5 ? histories : 1];
+    uint16_t next[Bits == 5 ? 1 : kMaxBeam];
+    uint16_t ordered_groups[Bits == 5 ? 1 : groups];
+    unsigned touched[Bits == 5 ? 1 : (groups + 31) / 32];
     unsigned warp_sums[kThreads / 32];
     // These phases never overlap. Read survivors into registers before
     // replay reuses the same memory for exact selection.
@@ -1164,9 +1165,17 @@ __device__ __forceinline__ Path best_path(const BlockState<Bits> &shared, const 
     unsigned best_order = 0xffffffffU;
     bool tied = false;
     int high = 0;
+    unsigned remaining = Bits == 5 && open ? (initial ? ~0U : shared.head[group]) : 0;
     int parent = open ? (initial ? group : int(shared.head[group])) : int(kMissing);
-    while (parent != kMissing) {
-        const int previous = initial ? parent : int(shared.active[parent].state);
+    while (Bits == 5 ? remaining != 0 : parent != kMissing) {
+        int previous;
+        if constexpr (Bits == 5) {
+            previous = group | ((__ffs(remaining) - 1) << 6);
+            remaining &= remaining - 1;
+            parent = initial ? previous : shared.parent_index[previous];
+        } else {
+            previous = initial ? parent : int(shared.active[parent].state);
+        }
         const float prior = initial ? 0.f : shared.active[parent].cost;
         const int state = (previous << Bits) | symbol;
         const float entry = Standard ? standard_codebook<Bits == 5>(unsigned(state)) : cb[state];
@@ -1185,11 +1194,13 @@ __device__ __forceinline__ Path best_path(const BlockState<Bits> &shared, const 
                 best_order = order;
             }
         }
-        if (initial) {
-            ++high;
-            parent = high < symbols ? (group | (high << (16 - 2 * Bits))) : int(kMissing);
-        } else {
-            parent = shared.next[parent];
+        if constexpr (Bits != 5) {
+            if (initial) {
+                ++high;
+                parent = high < symbols ? (group | (high << (16 - 2 * Bits))) : int(kMissing);
+            } else {
+                parent = shared.next[parent];
+            }
         }
     }
     if (tied && !initial && !exact && finite_cost(best.cost)) best.parent |= kTiedParent;
@@ -1211,7 +1222,8 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
     const float *cb = storage->codebook;
     const TileWorkspace workspace = tile_workspace(
         storage->workspace + size_t(slot) * tile_workspace_bytes(Bits, width), histories);
-    for (int group = thread; group < groups; group += kThreads) shared.head[group] = kMissing;
+    for (int group = thread; group < groups; group += kThreads)
+        shared.head[group] = Bits == 5 ? 0 : kMissing;
     if (thread == 0) {
         storage->status[tile] = {0, 0, 0};
         shared.boundary = 0;
@@ -1240,9 +1252,13 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
             if (!initial && thread < shared.count) {
                 const int state = shared.active[thread].state;
                 const int group = state & (groups - 1);
-                shared.next[thread] = uint16_t(atomicExch(&shared.head[group], unsigned(thread)));
-                if constexpr (Bits != 5)
+                if constexpr (Bits == 5) {
+                    shared.parent_index[state] = uint8_t(thread);
+                    atomicOr(&shared.head[group], 1U << (state >> 6));
+                } else {
+                    shared.next[thread] = uint16_t(atomicExch(&shared.head[group], unsigned(thread)));
                     atomicOr(&shared.touched[group >> 5], 1U << (group & 31));
+                }
             }
             __syncthreads();
 
@@ -1384,7 +1400,7 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
                         else current[position].cost = __uint_as_float(keys[round]);
                     }
                 }
-                if (thread < groups) shared.head[thread] = kMissing;
+                if (thread < groups) shared.head[thread] = 0;
             } else if (count < available) {
                 // Steady-state HT2–4 beams <=128 fit in the register cache.
                 if (expanded_count <= kCachedKeys * kThreads)
