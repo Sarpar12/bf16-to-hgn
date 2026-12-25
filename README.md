@@ -617,11 +617,9 @@ These are working-set bounds, not an exact RSS guarantee for every allocator/OS.
 
 Default `--ht-backend cpu --i4r-backend cpu --threads 1` is deliberate.
 `--threads` controls only CPU HT workers (1–64), not HIP or CUDA. HIP/CUDA
-HT encoding accelerates HT3/HT4 trellis search; HT row-scale preparation and
-forward rotation application remain on CPU. **HIP/CUDA I4R are the non-HT encoder
-exception:** both axes of the full forward rotation and I4R quantization
-run on GPU, without a CPU rotation pass. Sign generation, all other encoders,
-source import decoding/I/O and sidecar resolution remain on CPU.
+HT encoding accelerates forward rotation and trellis search. HT row-scale
+preparation, sign generation, source import decoding/I/O and sidecar
+resolution remain on CPU. I4R and Q4C-P have separate GPU backend options.
 GPU selection does not change matching-sidecar rules or permit
 stock-checkpoint fallback. GPU HT encoding supports beams 1–256; exact
 beam 0/full-state search and larger library-only beams require CPU.
@@ -644,18 +642,16 @@ There is no parallel whole-tensor/expert queue or automatic service management.
 Do not run full conversion on a host whose live model consumes its headroom.
 
 CUDA uses visible device 0 (`CUDA_VISIBLE_DEVICES` applies), restoring the
-caller's current device after each call. Calls are synchronous and
-mutex-serialized within persistent encoder/decoder contexts; concurrent
-callers do not create parallel GPU queues. Codebooks are cached by content,
-not pointer identity. HT encoding batches adapt to beam/bits, capped at 512
-tiles, using **135,141,376 bytes** of reusable device storage. Independent
-lazy decode storage uses **55,115,776 bytes**, and lazy I4R encoding storage
-uses **52,756,488 bytes**. All three together total **243,013,640 bytes**;
-these are native workspace bytes, excluding CUDA context/runtime/driver
-memory and host buffers, not a total device-memory or RSS guarantee.
-I4R-only encoding does not allocate the HT workspace. GPU selection does
-not manage serving processes or reserve device headroom; run qualification
-and conversion only where contention and memory use are safe.
+caller's current device after each call. HT search uses a shared 128 MiB
+workspace plus I/O buffers, processing up to 16,384 tiles per launch.
+For CUDA HT4 (both `mul1` and `pk16`) and HT5, conversion batches up to four
+gate/up pairs within an expert and can rotate the next batch while the
+current search runs. The GPU returns packed 128-byte HT4 or 160-byte HT5
+tiles in the same order as the CPU. Codebooks are matched by contents.
+`HGN_CUDA_VRAM_MIB` controls the optional rotation and paired verification
+buffers (default `1024`; `0` selects serial workspaces). This is not a
+reservation or a cap on required workspace or runtime memory. I4R-only
+encoding does not allocate the HT search workspace.
 
 The manifest records per-encoder `options.ht_backend` and
 `options.i4r_backend`; either omitted field in an older schema-2 manifest
@@ -1163,8 +1159,9 @@ strict first-wins candidate choice and lower-level midpoint ties. If a scale
 is not a finite F16, the encoder runs the CPU reference again to get the
 exact CPU error text.
 
-The CUDA HT3/HT4 search has these changes. Each change keeps CPU byte
-identity:
+The following measurements and changes describe the earlier CUDA HT3/HT4
+search. HT4 now uses parent bitmaps, replays only surviving ties, and
+specializes beam 128. The historical timings do not measure those changes.
 
 1. **Persistent grid.** The kernel starts only the number of blocks that can
    be resident at the same time. Each block encodes a series of tiles. The old
