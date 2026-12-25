@@ -1272,11 +1272,11 @@ fn encode_ht_gpu_rotated(
     native_ht_tile_count(count)?;
     let sources: Vec<*const f32> = parts.iter().map(|(values, _)| values.as_ptr()).collect();
     let scales: Vec<*const f32> = parts.iter().map(|(_, sv)| sv.as_ptr()).collect();
-    let packed = meta.ht_backend == HtBackend::Cuda && bits == 5;
+    let packed = meta.ht_backend == HtBackend::Cuda && bits >= 4;
     let mut output = vec![0u8; if packed { count / 8 * bits } else { count }];
     // SAFETY: each part holds rows*cols finite values and rows scales, su holds
-    // cols signs (validated by the caller). Rotated CUDA HT5 writes 160 bytes
-    // per tile; all other calls write 256. No pointers survive the return.
+    // cols signs (validated by the caller). Rotated CUDA HT4/5 writes 128/160
+    // bytes per tile; other calls write 256. No pointers survive the return.
     let result = unsafe {
         native(
             sources.as_ptr(),
@@ -1585,7 +1585,7 @@ pub fn encode_i64(values: &[i64]) -> Vec<u8> {
 }
 
 /// Encode corresponding 128-row gate/up bands of one expert. CPU and CUDA
-/// HT5 accept multiple pairs with one shared input rotation. Pairs are
+/// HT4/HT5 accept multiple pairs with one shared input rotation. Pairs are
 /// band-major; each column strip contains eight gate tiles then eight up tiles.
 pub fn encode_ht_gate_up_bands(
     encoding: Encoding,
@@ -1596,8 +1596,8 @@ pub fn encode_ht_gate_up_bands(
     up_meta: &QuantMeta<'_>,
 ) -> Result<Vec<u8>> {
     let bits = encoding.ht_bits().context("gate/up bands require HT")?;
-    let rows = if encoding == Encoding::Ht5Pk16 && gate_meta.ht_backend != HtBackend::Hip {
-        gate_meta.sv.len()
+    let rows = if bits >= 4 && gate_meta.ht_backend != HtBackend::Hip {
+        gate_meta.sv.len().max(128)
     } else {
         128
     };
@@ -3360,14 +3360,26 @@ mod backend_tests {
     #[test]
     #[ignore = "requires a visible CUDA device; HT5 cutoff and parent ties"]
     fn cuda_ht5_ties_and_changed_pk16_match_cpu() {
+        ties_and_changed_pk16_match_cpu(5);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a visible CUDA device; HT4 cutoff and parent ties"]
+    fn cuda_ht4_ties_and_changed_pk16_match_cpu() {
+        ties_and_changed_pk16_match_cpu(4);
+    }
+
+    #[cfg(feature = "cuda")]
+    fn ties_and_changed_pk16_match_cpu(bits: usize) {
         HtBackend::Cuda.preflight().unwrap();
         let mut table = crate::ht_codebook::pk16_table().to_vec();
-        let tiles = tile_corpus(5);
+        let tiles = tile_corpus(bits);
         let compare = |book: &[f32], beam| {
             assert_eq!(
-                native_symbols(HtBackend::Cuda, &tiles, book, beam, 5),
-                native_symbols(HtBackend::Cpu, &tiles, book, beam, 5),
-                "HT5 beam={beam}"
+                native_symbols(HtBackend::Cuda, &tiles, book, beam, bits),
+                native_symbols(HtBackend::Cpu, &tiles, book, beam, bits),
+                "HT{bits} beam={beam}"
             );
         };
         compare(&table, 128);
@@ -3381,6 +3393,10 @@ mod backend_tests {
         }
         table.copy_from_slice(crate::ht_codebook::pk16_table());
         compare(&table, 128);
+        if bits == 4 {
+            table.copy_from_slice(ht_codebook());
+            compare(&table, 128);
+        }
     }
 
     #[cfg(any(feature = "hip", feature = "cuda"))]
