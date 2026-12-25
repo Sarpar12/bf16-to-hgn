@@ -66,10 +66,15 @@ struct Path {
     uint16_t state;
     float cost;
 };
+// Only pass one records a trace: at most 256 parents and 32 symbols.
 struct Trace {
-    uint16_t parent;
-    uint16_t symbol;
+    uint16_t packed;
+    __device__ Trace(uint16_t parent, uint16_t symbol)
+        : packed(uint16_t(parent | (symbol << 8))) {}
+    __device__ int parent() const { return packed & 255; }
+    __device__ uint8_t symbol() const { return uint8_t(packed >> 8); }
 };
+static_assert(kMaxBeam <= 256 && kMaxHtBits <= 8);
 struct TileStatus {
     int code;
     int pass;
@@ -104,10 +109,10 @@ struct DeviceStorage {
     unsigned next_tile;
     alignas(Path) uint8_t workspace[kWorkspaceBytes];
 };
-static_assert(sizeof(Path) == 8 && sizeof(Trace) == 4);
+static_assert(sizeof(Path) == 8 && sizeof(Trace) == 2);
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 // One persistent allocation: 128 MiB arena plus codebook/I/O for kBatch tiles.
-// Per-slot layout uses 28*histories + 1024*beam bytes, all naturally aligned.
+// Per-slot layout uses 28*histories + 512*beam bytes, all naturally aligned.
 // Changing bits/beam only reinterprets this arena after the preceding sync.
 static_assert(sizeof(DeviceStorage) == kStates * 4 + size_t(kBatch) * kLength * 5
               + size_t(kBatch) * sizeof(TileStatus) + sizeof(unsigned) + kWorkspaceBytes);
@@ -1537,9 +1542,9 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int requ
             } else {
                 for (int t = kLength - 1; t >= 0; --t) {
                     const Trace back = workspace.trace[t * width + end];
-                    if (Bits == 5 && packed) shared.symbols[t] = uint8_t(back.symbol);
-                    else storage->codes[tile * kLength + t] = uint8_t(back.symbol);
-                    end = back.parent;
+                    if (Bits == 5 && packed) shared.symbols[t] = back.symbol();
+                    else storage->codes[tile * kLength + t] = back.symbol();
+                    end = back.parent();
                 }
             }
         }

@@ -12,7 +12,7 @@ Focus on `layers.0.mlp.experts.gate_up_proj.weight` during **Convert passes**, n
 - [x] **Reconstruct previous candidates on demand.** Compare the cost of saving prior candidates every step with rebuilding them only when a surviving tie needs exact replay.
 - [x] **Finish small radix selections in one warp.** Measure whether fewer block-wide barriers offset the cost of gathering the remaining candidates.
 - [x] **Specialize beam 128.** Compare register use, spills, occupancy, and throughput while retaining the generic kernel for all other supported beams.
-- [ ] **Pack traceback entries into 16 bits.** Use eight bits for the parent index and five for the symbol. Check beam 256, partial closure, and tie-heavy inputs against CPU output.
+- [x] **Pack traceback entries into 16 bits.** Use eight bits for the parent index and five for the symbol. Check beam 256, partial closure, and tie-heavy inputs against CPU output.
 
 ## 2. Optimizations using more VRAM
 
