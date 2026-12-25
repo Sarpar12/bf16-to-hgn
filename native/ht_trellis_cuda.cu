@@ -1277,9 +1277,10 @@ __device__ __noinline__ void rebuild_ht5(const BlockState<5> &shared, const floa
 // One complete two-pass tile search. Every early return is block-uniform.
 // The workspace slot belongs to the calling block, not to the tile: a
 // persistent block reuses it serially for each tile it owns.
-template<int Bits, bool Standard>
-__device__ void encode_tile(DeviceStorage *storage, const float *tiles, int width, int tile, int slot,
+template<int Bits, bool Standard, int Beam>
+__device__ void encode_tile(DeviceStorage *storage, const float *tiles, int requested_width, int tile, int slot,
                             BlockState<Bits> &shared, bool packed) {
+    const int width = Beam ? Beam : requested_width;
     constexpr int symbols = 1 << Bits;
     constexpr int histories = kStates >> Bits;
     constexpr int groups = histories >> Bits;
@@ -1553,13 +1554,13 @@ __device__ void encode_tile(DeviceStorage *storage, const float *tiles, int widt
 // Persistent blocks own workspace slots. HT5 claims another tile as soon
 // as one finishes, so costly tie replays cannot stall a whole static stripe.
 // The first wave needs no atomics. Tile indices still determine all outputs.
-template<int Bits, bool Standard>
+template<int Bits, bool Standard, int Beam = 0>
 __global__ __launch_bounds__(kThreads, 4) void encode_tiles(
     DeviceStorage *storage, const float *tiles, int width, int count, bool packed) {
     __shared__ BlockState<Bits> shared;
     int tile = int(blockIdx.x);
     while (tile < count) {
-        encode_tile<Bits, Standard>(storage, tiles, width, tile, int(blockIdx.x), shared, packed);
+        encode_tile<Bits, Standard, Beam>(storage, tiles, width, tile, int(blockIdx.x), shared, packed);
         if constexpr (Bits == 5) {
             if (count <= int(gridDim.x)) return;
             if (threadIdx.x == 0) shared.tile = gridDim.x + atomicAdd(&storage->next_tile, 1U);
@@ -1610,8 +1611,8 @@ struct Context {
     bool codebook_valid = false;
     bool decode_codebook_valid = false;
     int multiprocessors = 0;
-    // Co-resident blocks: [bits - kMinHtBits][computed codebook].
-    int resident_ht[kMaxHtBits - kMinHtBits + 1][2] = {};
+    // Occupancy belongs to a kernel image, including the fixed-beam variant.
+    int resident_ht[kMaxHtBits - kMinHtBits + 1][2][2] = {};
     bool standard_codebook_cached = false;
     bool pk16_codebook_cached = false;
 
@@ -1643,6 +1644,8 @@ struct Context {
             {reinterpret_cast<const void *>(encode_tiles<3, true>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<4, true>), kThreads},
             {reinterpret_cast<const void *>(encode_tiles<5, true>), kThreads},
+            {reinterpret_cast<const void *>(encode_tiles<5, false, 128>), kThreads},
+            {reinterpret_cast<const void *>(encode_tiles<5, true, 128>), kThreads},
             {reinterpret_cast<const void *>(decode_row_axis<0>), kThreads},
             {reinterpret_cast<const void *>(decode_row_axis<2>), kThreads},
             {reinterpret_cast<const void *>(decode_row_axis<3>), kThreads},
@@ -1834,6 +1837,7 @@ int encode(Context &state, const float *tiles, const float *codebook,
     auto &status = state.tile_status;
     const size_t total = size_t(count);
     const bool standard = bits == 5 ? state.pk16_codebook_cached : state.standard_codebook_cached;
+    const bool fixed = bits == 5 && beam == 128;
     const void *kernel = bits == 2
         ? (standard ? reinterpret_cast<const void *>(encode_tiles<2, true>)
                     : reinterpret_cast<const void *>(encode_tiles<2, false>))
@@ -1843,9 +1847,12 @@ int encode(Context &state, const float *tiles, const float *codebook,
         : bits == 4
         ? (standard ? reinterpret_cast<const void *>(encode_tiles<4, true>)
                     : reinterpret_cast<const void *>(encode_tiles<4, false>))
+        : fixed
+        ? (standard ? reinterpret_cast<const void *>(encode_tiles<5, true, 128>)
+                    : reinterpret_cast<const void *>(encode_tiles<5, false, 128>))
         : (standard ? reinterpret_cast<const void *>(encode_tiles<5, true>)
                     : reinterpret_cast<const void *>(encode_tiles<5, false>));
-    int &resident = state.resident_ht[bits - kMinHtBits][standard];
+    int &resident = state.resident_ht[bits - kMinHtBits][standard][fixed];
     if (resident == 0) {
         // Block state lives in shared memory; prefer the largest carveout so
         // shared capacity does not cap residency below the register limit.
