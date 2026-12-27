@@ -43,7 +43,7 @@ fn paired_stream_encode_and_independent_verify_cover_canonical_source_order() {
         .map(|index| (index % 29) as f32 / 32.0 + (index / (128 * cols)) as f32 / 8.0)
         .collect();
     let snapshot = expert_source(&directory.path().join("source"), &[3, 512, 128], &values);
-    for encoding in [Encoding::Ht, Encoding::Ht3, Encoding::Ht5Pk16] {
+    for encoding in [Encoding::Ht, Encoding::HtPk16, Encoding::Ht3, Encoding::Ht5Pk16] {
         let logical = TensorPlan {
             name: "layers.1.mlp.experts.gate_up_proj.weight".into(),
             shape: vec![3, 512, 128],
@@ -101,10 +101,10 @@ fn paired_stream_encode_and_independent_verify_cover_canonical_source_order() {
         .unwrap();
         assert_eq!(hash, snapshot.hash_tensor("expert").unwrap());
         writer.finish().unwrap();
-        if encoding == Encoding::Ht5Pk16 {
+        if matches!(encoding.ht_bits(), Some(4 | 5)) {
             // Exercise the same bounded producer/consumer path without a
             // device. Three experts exercise lane reuse and a partial final wave.
-            let piped_path = directory.path().join("pipelined.hgn");
+            let piped_path = directory.path().join(format!("pipelined-{encoding:?}.hgn"));
             let mut piped = Writer::create(&piped_path, &plan).unwrap();
             let piped_hash = encode_gate_up(
                 &snapshot,

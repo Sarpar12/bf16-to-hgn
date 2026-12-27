@@ -668,7 +668,7 @@ fn encode_tensor(
         && tensor.shape.len() == 3
         && tensor.name.ends_with(".gate_up_proj.weight")
     {
-        let pairs = if tensor.encoding == Encoding::Ht5Pk16
+        let pairs = if matches!(tensor.encoding.ht_bits(), Some(4 | 5))
             && options.ht_backend == codec::HtBackend::Cuda
         {
             4
@@ -916,7 +916,7 @@ fn encode_gate_up(
         "gate/up requires complete paired bands"
     );
     let pair_bytes = codec::payload_layout(tensor.encoding, 256, cols)?.len;
-    // Four gate/up pairs cover one Qwen4 HT5 expert. Keep both planes
+    // Four gate/up pairs cover one Qwen4 HT4/5 expert. Keep both planes
     // within the host value budget and never span an expert boundary.
     let batch_rows = (HT_GPU_BATCH_VALUES / cols / (2 * MATRIX_ROWS)).clamp(1, max_pairs)
         * MATRIX_ROWS;

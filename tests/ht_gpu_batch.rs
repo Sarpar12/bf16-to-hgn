@@ -95,7 +95,7 @@ fn multiple_bands_match_concatenated_cpu_bands(backend: HtBackend) {
     }
 }
 
-fn ht5_four_pairs_match_single_pairs(backend: HtBackend) {
+fn four_pairs_match_single_pairs(backend: HtBackend, encoding: Encoding) {
     let (rows, cols) = (512, 128);
     let gate = values(rows, cols, 17);
     let up = values(rows, cols, 23);
@@ -103,7 +103,6 @@ fn ht5_four_pairs_match_single_pairs(backend: HtBackend) {
     let gate_sv = ht_row_scales(&gate, rows, cols, &generate_signs(11, "gate", rows)).unwrap();
     let up_sv = ht_row_scales(&up, rows, cols, &generate_signs(11, "up", rows)).unwrap();
     let meta = QuantMeta { su: &su, sv: &gate_sv, ht_beam: 7, ..QuantMeta::default() };
-    let encoding = Encoding::Ht5Pk16;
     let mut expected = Vec::new();
     for start in (0..rows).step_by(128) {
         let end = start + 128;
@@ -123,32 +122,57 @@ fn ht5_four_pairs_match_single_pairs(backend: HtBackend) {
 
 #[test]
 fn ht5_four_cpu_pairs_match_concatenation() {
-    ht5_four_pairs_match_single_pairs(HtBackend::Cpu);
+    four_pairs_match_single_pairs(HtBackend::Cpu, Encoding::Ht5Pk16);
+}
+
+#[test]
+fn ht4_four_cpu_pairs_match_concatenation() {
+    for encoding in [Encoding::Ht, Encoding::HtPk16] {
+        four_pairs_match_single_pairs(HtBackend::Cpu, encoding);
+    }
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires a visible CUDA device"]
 fn cuda_ht5_four_pairs_match_cpu_concatenation() {
-    ht5_four_pairs_match_single_pairs(HtBackend::Cuda);
+    four_pairs_match_single_pairs(HtBackend::Cuda, Encoding::Ht5Pk16);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a visible CUDA device"]
+fn cuda_ht4_four_pairs_match_cpu_concatenation() {
+    for encoding in [Encoding::Ht, Encoding::HtPk16] {
+        four_pairs_match_single_pairs(HtBackend::Cuda, encoding);
+    }
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires a visible CUDA device"]
 fn cuda_ht5_paired_round_trip_matches_cpu() {
-    ht5_paired_round_trip_matches_cpu(HtBackend::Cuda, DecodeBackend::Cuda);
+    paired_round_trip_matches_cpu(HtBackend::Cuda, DecodeBackend::Cuda, Encoding::Ht5Pk16);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a visible CUDA device"]
+fn cuda_ht4_paired_round_trip_matches_cpu() {
+    for encoding in [Encoding::Ht, Encoding::HtPk16] {
+        paired_round_trip_matches_cpu(HtBackend::Cuda, DecodeBackend::Cuda, encoding);
+    }
 }
 
 #[cfg(feature = "hip")]
 #[test]
 #[ignore = "requires a visible gfx1151 HIP device"]
 fn hip_ht5_paired_round_trip_matches_cpu() {
-    ht5_paired_round_trip_matches_cpu(HtBackend::Hip, DecodeBackend::Hip);
+    paired_round_trip_matches_cpu(HtBackend::Hip, DecodeBackend::Hip, Encoding::Ht5Pk16);
 }
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
-fn ht5_paired_round_trip_matches_cpu(encoder: HtBackend, decoder: DecodeBackend) {
+fn paired_round_trip_matches_cpu(encoder: HtBackend, decoder: DecodeBackend, encoding: Encoding) {
     encoder.preflight().unwrap();
     let (rows, cols) = (128, 128);
     let gate = values(rows, cols, 7);
@@ -167,7 +191,7 @@ fn ht5_paired_round_trip_matches_cpu(encoder: HtBackend, decoder: DecodeBackend)
         ..gate_meta
     };
 
-    let encoding = Encoding::Ht5Pk16;
+    let bits = encoding.ht_bits().unwrap();
     let expected = encode_ht_gate_up_bands(encoding, &gate, &up, cols, &gate_meta, &up_meta).unwrap();
     let actual = encode_ht_gate_up_bands(
         encoding,
@@ -184,10 +208,10 @@ fn ht5_paired_round_trip_matches_cpu(encoder: HtBackend, decoder: DecodeBackend)
         },
     )
     .unwrap();
-    assert_eq!(actual.len(), (cols / 16) * 16 * 160);
+    assert_eq!(actual.len(), 2 * rows * cols * bits / 8);
     assert_eq!(actual, expected);
 
-    // HT5 decode accepts the non-unit half input rotations found in shipped
+    // HT decode accepts the non-unit half input rotations found in shipped
     // files. Check both offsets against the CPU using the actual GPU payload.
     let decode_su: Vec<_> = su
         .iter()
@@ -203,12 +227,12 @@ fn ht5_paired_round_trip_matches_cpu(encoder: HtBackend, decoder: DecodeBackend)
         let expected =
             decode_ht_gate_up_band(encoding, &actual, cols, offset == 8, &meta).unwrap();
         let decoded = decode_ht(
-            decoder, &actual, rows, cols, 5, meta.su, meta.sv, 16, offset, codebook,
+            decoder, &actual, rows, cols, bits, meta.su, meta.sv, 16, offset, codebook,
         )
         .unwrap();
         assert!(
             decoded.iter().map(|v| v.to_bits()).eq(expected.iter().map(|v| v.to_bits())),
-            "HT5 decode differs from CPU at projection tile offset {offset}"
+            "{encoding:?} decode differs from CPU at projection tile offset {offset}"
         );
     }
 }
